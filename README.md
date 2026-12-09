@@ -166,6 +166,8 @@ npm run coverage   # 只跑覆盖率报告
 
 客户端测试跑在真实 DOM（jsdom）+ 真实 React 上：`test/helpers/dom.mjs` 装环境，`test/helpers/mount.mjs` 真正挂载组件。这样「组件渲染时抛错」这类问题会被测到——只检查返回的元素树是看不到的。`load-client.mjs` 用 `vm` 以固定文件名加载 `client.js`，既让每次加载有独立模块状态，又不会把覆盖率拆成多份。
 
+`test/performance-resources.test.mjs` 固定长流性能预算：2,000 段累计 Markdown、5,000 段 DSML、10,000 次上下文计算；同时断言搜索缓存不超过 40 条、渲染答案缓存不超过 8 条。预算故意留有余量，用并发 CI 和覆盖率插桩也不会误报，目标是抓住数量级退化和无界增长。Answer snapshot 的文件 TTL/200 条上限、临时文件/坏文件/权限失败和内存 200 条上限也在 `test/answers.test.mjs` 里。
+
 覆盖：路由注册与销毁、守卫、模型解析、上下文拼装与截断、SSE 帧与中断、存储 schema/上限/TTL/孤儿清理/并发写、锚点重锚、搜索与截断、卡片挂载与交互（提问、流式、复制、记录增删、模型菜单、详情条、跨会话搜索）、高亮 overlay 绘制与点击定位。
 
 ## 如何跑 E2E
