@@ -202,6 +202,7 @@ export function apply(ctx, options = {}) {
       : options.storeRoot !== undefined ? { root: join(options.storeRoot, 'answers') }
         : {},
   )
+  void answers.sweep()
   const streamIdleTimeoutMs = Number.isFinite(options.streamIdleTimeoutMs) && options.streamIdleTimeoutMs > 0
     ? options.streamIdleTimeoutMs
     : STREAM_IDLE_TIMEOUT_MS
