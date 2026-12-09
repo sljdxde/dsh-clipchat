@@ -42,34 +42,6 @@ function endlessFetch() {
   return { fetchImpl, calls }
 }
 
-/** A fetch that answers with usage frames on every call. */
-function usageFetch() {
-  const bodies = []
-  const fetchImpl = async (url, init) => {
-    if (String(url).includes('/dsh-clipchat/models')) return { ok: true, json: async () => ({ models: [] }) }
-    bodies.push(JSON.parse(init.body))
-    const body = 'data: {"type":"meta","provider":"deepseek","model":"deepseek-chat"}\n\n'
-      + 'data: {"type":"delta","text":"ok"}\n\n'
-      + 'data: {"type":"usage","usage":{"inputTokens":321,"outputTokens":45}}\n\n'
-      + 'data: {"type":"done"}\n\n'
-    const bytes = new TextEncoder().encode(body)
-    let sent = false
-    return {
-      ok: true,
-      body: {
-        getReader: () => ({
-          read: async () => {
-            if (sent) return { value: undefined, done: true }
-            sent = true
-            return { value: bytes, done: false }
-          },
-        }),
-      },
-    }
-  }
-  return { fetchImpl, bodies }
-}
-
 async function typeAndSend(container, text) {
   const ta = container.querySelector('.clipchat-card__ta')
   const setter = Object.getOwnPropertyDescriptor(globalThis.window.HTMLTextAreaElement.prototype, 'value').set
@@ -192,38 +164,6 @@ test('two 4 MB files are refused once their total passes the cap', async () => {
     await pickFiles(container, [second])
     assert.equal(container.querySelectorAll('.clipchat-card__fchip').length, 1, 'the total cap keeps the first only')
     assert.match(container.querySelector('.clipchat-card__hint').textContent, /attachTotalTooLarge/)
-  })
-})
-
-test('re-keeping an answer stores that round usage, not the running total', async () => {
-  const { fetchImpl } = usageFetch()
-  globalThis.fetch = fetchImpl
-  await withCard(async ({ container, plugin }) => {
-    for (const text of ['第一问', '第二问']) {
-      await typeAndSend(container, text)
-      await flush(120)
-    }
-    assert.match(container.querySelector('.clipchat-card__tokens').textContent, /642/)
-
-    // 取消记录 then 记录 re-keeps the last answer through the fallback path.
-    const toggle = () => [...container.querySelectorAll('.clipchat-actions__btn')]
-      .find((button) => button.textContent === 'unrecord' || button.textContent === 'record')
-    assert.equal(toggle().textContent, 'unrecord', 'the answer is kept by default')
-    // Both rounds live in one record: cancel twice to drop it entirely, then
-    // keep again — that is the fallback path that used to store the running total.
-    for (let i = 0; i < 2; i += 1) {
-      await act(async () => { click(toggle()) })
-      await flush(30)
-    }
-    assert.equal(toggle().textContent, 'record', 'the record is gone after two cancels')
-    await act(async () => { click(toggle()) })
-    await flush(30)
-
-    const records = plugin.__test.recordList()
-    const turns = records.flatMap((record) => record.turns ?? [])
-    const last = turns[turns.length - 1]
-    assert.ok(last, 'a record turn exists')
-    assert.deepEqual(last.usage, { input: 321, output: 45 }, 'the stored usage is one round, not the total')
   })
 })
 

@@ -146,6 +146,7 @@ test('route error codes map to readable localized messages', () => {
   assert.equal(test_.errorMessageOf({ error: 'selection-too-long' }, translate), 'selectionTooLong')
   assert.equal(test_.errorMessageOf({ error: 'llm-unavailable' }, translate), 'llmUnavailable')
   assert.equal(test_.errorMessageOf({ error: 'unauthorized' }, translate), 'forbidden')
+  assert.equal(test_.errorMessageOf({ error: 'tool-only' }, translate), 'toolOnly')
   assert.equal(test_.errorMessageOf({ error: 'other', message: 'detail' }, translate), 'detail')
   assert.equal(test_.errorMessageOf(undefined, translate), 'failed')
 })

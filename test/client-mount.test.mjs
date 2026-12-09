@@ -232,38 +232,3 @@ test('the quote menu expands into the card on 问这段', async () => {
     }
   }, selectionHtml())
 })
-
-test('cancelling a record on a reopened highlight drops only its newest turn', async () => {
-  await withDom(async () => {
-    globalThis.React = (await import('react')).default ?? await import('react')
-    globalThis.fetch = async () => ({ ok: true, json: async () => ({ models: [] }) })
-    const mounted = await mountComponent((plugin) => {
-      plugin.__test.addRecord({
-        id: 'r-two',
-        highlightId: 'h-two',
-        selection: 'selected passage',
-        turns: [
-          { question: 'older question', answer: 'older answer', provider: 'p', model: 'm', createdAt: 1000 },
-          { question: 'newer question', answer: 'newer answer', provider: 'p', model: 'm', createdAt: 2000 },
-        ],
-        createdAt: 1000,
-        updatedAt: 2000,
-      }, 'session-test')
-      return cardProps({ initialHighlightId: 'h-two' })
-    })
-    try {
-      const toggle = [...mounted.container.querySelectorAll('.clipchat-actions__btn')]
-        .find((button) => button.textContent === 'unrecord')
-      assert.ok(toggle, 'the cancel button rendered for a recalled record')
-      await act(async () => {
-        click(toggle)
-      })
-      await flush()
-      const record = mounted.plugin.__test.recordList()[0]
-      assert.deepEqual(record.turns.map((turn) => turn.question), ['older question'],
-        'only the newest turn was dropped')
-    } finally {
-      await mounted.unmount()
-    }
-  })
-})

@@ -11,6 +11,7 @@ window.__ModuleLoader__.load({
     const MODELS_PATH = '/dsh-clipchat/models'
     const SEARCH_PATH = '/dsh-clipchat/search'
     const CONTEXT_PATH = '/dsh-clipchat/context'
+    const ANSWER_PATH = '/dsh-clipchat/answer'
     /** Rough characters-per-token for mixed Chinese and code; display only. */
     const CHARS_PER_TOKEN = 1.6
     const FOLLOW_MODEL = 'follow'
@@ -18,6 +19,8 @@ window.__ModuleLoader__.load({
     const RECENT_LIMIT = 3
     const NEIGHBOR_LIMIT = 2
     const SEARCH_LIMIT = 20
+    /** A candidate-confirming Enter can arrive just after compositionend. */
+    const IME_ENTER_GRACE_MS = 150
 
     /* Drag and resize geometry. Distances are CSS pixels. */
     /** Smallest card the user may shrink to; below this the footer has nowhere to go. */
@@ -78,7 +81,8 @@ window.__ModuleLoader__.load({
       close: '关闭',
       placeholder: '直接问，或选一个快问',
       placeholderWithFiles: '已附加内容，可补充问题，或直接发送',
-      inputHint: 'Enter 发送，Shift+Enter 换行',
+      inputHint: 'Enter 发送，Shift+Enter 换行；输入法组合中的回车只用于选字',
+      composerKeys: 'Enter 发送 · Shift+Enter 换行',
       attach: '添加图片或文件',
       attachTooMany: '最多 {max} 个附件',
       attachTooLarge: '{name} 超过 {max}，已跳过',
@@ -99,12 +103,19 @@ window.__ModuleLoader__.load({
       resizeHint: '拖动调整卡片大小',
       empty: '（未读到选段）',
       send: '发送',
-      thinking: '正在回答…',
+      thinking: '正在回答',
+      searching: '联网搜索中',
+      searchElapsed: '联网搜索中 · {seconds}s',
+      answerElapsed: '正在回答 · {seconds}s',
+      answerSlow: '模型响应较慢，仍在等待 · {seconds}s',
+      toolRunning: '正在调用 {name}',
+      threadRestored: '上次回答中断了，提问已保留；重新发送即可继续。',
       tokensIn: '输入',
       tokensOut: '输出',
       noTokens: 'token —',
       failed: '请求失败，请重试',
       emptyAnswer: '模型这次没有返回正文（输出可能全用在思考上了），请重试或换个模型',
+      toolOnly: '模型只返回了工具调用，没有生成回答，请重试',
       network: '网络异常，请重试',
       aborted: '已停止，可重新发送',
       stop: '停止',
@@ -114,17 +125,18 @@ window.__ModuleLoader__.load({
       contextTooLong: '上下文过长，请缩短问题',
       llmUnavailable: '模型服务暂不可用，请稍后重试',
       forbidden: '没有权限或登录已失效，请刷新页面',
-      highlight: '高亮这段',
+      highlight: '高亮',
+      highlightHint: '在原文标出这段，并让回答自动保存到它下面',
       highlighted: '已高亮',
       unhighlight: '取消高亮',
+      unhighlightHint: '取消高亮并删除这条划线下的全部问答',
       unavailable: '当前会话只读或为子会话，暂不支持滑词提问。',
       model: '模型',
       followModel: '跟随主会话',
+      fastRoute: '快速',
       invalidModel: '所选模型不可用，请换一个',
-      record: '记录',
-      unrecord: '取消记录',
-      unrecordHint: '已记录，点击取消',
-      records: '记录',
+      records: '查看记录',
+      recordsHint: '打开记录列表',
       backToMain: '带回主线',
       inserted: '已插入',
       insertFailed: '无法插入，请手动复制',
@@ -145,31 +157,47 @@ window.__ModuleLoader__.load({
       locate: '定位到原文',
       locateFailed: '原文位置已找不到',
       locateHint: '点击展开并定位到原文',
-      detail: '详细',
-      detailHint: '开启后注入整段会话的历史',
-      detailOff: '近 3 轮',
-      detailOn: '全部 {turns} 轮',
-      detailDegraded: '降级 · 退回近 3 轮',
-      detailLoading: '读取历史…',
+      detail: '详细历史',
+      detailHint: '开启后用全量会话历史，替代近 3 轮问答',
+      capability: '联网',
+      capabilityHint: '开启后可以联网搜索并调用工具',
+      detailOff: '近 3 轮问答',
+      detailOn: '全量历史 · {turns} 轮',
+      detailDegraded: '历史不可用 · 近 3 轮',
+      detailLoading: '正在读取全量历史…',
       detailFailed: '历史读取失败，已退回近轮上下文',
-      detailMore: '明细',
-      detailHead: '本次注入',
-      detailAdded: '详细模式追加',
-      detailRows: '注入内容',
+      detailMore: '范围',
+      detailHead: '上下文范围',
+      detailLead: '“详细历史”只替换会话轮次，选段与当前消息始终发送。',
+      detailBase: '选段上下文',
+      detailBaseTag: '始终发送',
+      detailHistory: '会话轮次',
+      historyRecent: '近 3 轮问答',
+      historyDetail: '全量历史',
+      historyNoteOff: '开启“详细历史”后，这里会替换为全量历史',
+      historyNoteOn: '已替换关闭时的近 3 轮问答',
+      historyNoteDegraded: '历史读取失败，本次仍用近 3 轮问答',
+      historyNoteLoading: '正在读取全量历史，本次先按近 3 轮问答发送',
+      historyNone: '暂无更早轮次',
+      historyEmpty: '没有可用轮次',
+      historyCount: '共 {turns} 轮',
+      historyOmitted: '更早 {turns} 轮已压缩',
+      historyTools: '工具记录 {tools} 次',
+      historySummary: '压缩摘要 {chars} 字',
+      turnSingle: '第 {n} 轮',
+      turnRange: '第 {from}–{to} 轮',
+      turnList: '第 {list} 轮',
+      charsValue: '{chars} 字',
       detailTotal: '合计 {chars} · {tokens}',
-      detailNoteOff: '只给这一段附近的上下文，不含工具调用与更早的轮次',
-      detailNoteOn: '整段会话：从第 {first} 轮起，含更早轮次的压缩摘要',
+      detailNoteOff: '详细历史关闭：近 3 轮问答，不含工具与更早轮次',
+      detailNoteOn: '详细历史开启：全量历史，替代近 3 轮问答',
       detailNoteDegraded: '历史读取失败，已退回近轮上下文；回答不受影响，可重试',
       ctxSelection: '选段',
       ctxMessage: '整条消息',
       ctxNeighbors: '同轮前后',
-      ctxRecent: '前 3 轮问答',
-      ctxTurns: '历史轮次',
-      ctxTools: '工具调用',
-      ctxSummary: '压缩摘要',
       collapseAnswer: '收起',
       threadHint: '问一句，这段话就会记在原文上。',
-      threadHintSub: '回答会自动记录，不需要时点「取消记录」。',
+      threadHintSub: '回答会自动保存在这条高亮下；取消高亮会连同全部问答一起删除。',
       generating: '生成中…',
       presetExplain: '解释这段',
       presetExplainQ: '解释这段',
@@ -186,7 +214,8 @@ window.__ModuleLoader__.load({
       close: 'Close',
       placeholder: 'Ask, or pick a quick question',
       placeholderWithFiles: 'Attached — add a question, or send as is',
-      inputHint: 'Enter to send, Shift+Enter for a new line',
+      inputHint: 'Enter sends, Shift+Enter adds a line; Enter during IME composition only confirms a candidate',
+      composerKeys: 'Enter sends · Shift+Enter for a new line',
       attach: 'Add images or files',
       attachTooMany: 'At most {max} attachments',
       attachTooLarge: '{name} is over {max} and was skipped',
@@ -207,12 +236,19 @@ window.__ModuleLoader__.load({
       resizeHint: 'Drag to resize the card',
       empty: '(no selected text)',
       send: 'Send',
-      thinking: 'Answering…',
+      thinking: 'Answering',
+      searching: 'Searching the web',
+      searchElapsed: 'Searching the web · {seconds}s',
+      answerElapsed: 'Answering · {seconds}s',
+      answerSlow: 'The model is slow; still waiting · {seconds}s',
+      toolRunning: 'Calling {name}',
+      threadRestored: 'The previous answer was interrupted; your question was kept. Send it again to continue.',
       tokensIn: 'in',
       tokensOut: 'out',
       noTokens: 'token —',
       failed: 'Request failed. Try again.',
       emptyAnswer: 'The model returned no text (its output may have gone to reasoning). Try again or pick another model.',
+      toolOnly: 'The model returned only a tool call. Try again.',
       network: 'Network error. Try again.',
       aborted: 'Stopped. You can send again.',
       stop: 'Stop',
@@ -223,16 +259,17 @@ window.__ModuleLoader__.load({
       llmUnavailable: 'The model service is unavailable. Try again later.',
       forbidden: 'Not allowed, or the session expired. Refresh the page.',
       highlight: 'Highlight',
+      highlightHint: 'Mark this passage and keep its answers underneath it',
       highlighted: 'Highlighted',
       unhighlight: 'Remove highlight',
+      unhighlightHint: 'Remove this highlight and delete every question kept under it',
       unavailable: 'This conversation is read-only or a subagent, so clipchat is unavailable.',
       model: 'Model',
       followModel: 'Follow main session',
+      fastRoute: 'fast',
       invalidModel: 'That model is not available. Pick another.',
-      record: 'Keep',
-      unrecord: 'Un-keep',
-      unrecordHint: 'Kept. Click to remove.',
-      records: 'Records',
+      records: 'View records',
+      recordsHint: 'Open the records list',
       backToMain: 'Send to main',
       inserted: 'Inserted',
       insertFailed: 'Could not insert. Copy manually.',
@@ -253,31 +290,47 @@ window.__ModuleLoader__.load({
       locate: 'Show in reply',
       locateFailed: 'That passage is no longer on screen',
       locateHint: 'Click to expand and jump to the passage',
-      detail: 'Detail',
-      detailHint: 'Inject the whole session history',
+      detail: 'Full history',
+      detailHint: 'Use the whole session history instead of the last 3 turns',
+      capability: 'Web',
+      capabilityHint: 'Enable web search and host tools',
       detailOff: 'last 3 turns',
-      detailOn: 'all {turns} turns',
-      detailDegraded: 'degraded · last 3 turns',
-      detailLoading: 'reading history…',
+      detailOn: 'full history · {turns} turns',
+      detailDegraded: 'history unavailable · last 3 turns',
+      detailLoading: 'reading full history…',
       detailFailed: 'History unavailable, fell back to nearby turns',
-      detailMore: 'details',
-      detailHead: 'injected now',
-      detailAdded: 'added by detailed mode',
-      detailRows: 'Injected',
+      detailMore: 'scope',
+      detailHead: 'Context scope',
+      detailLead: 'Full history replaces only the conversation turns; the selection and current message are always sent.',
+      detailBase: 'Passage context',
+      detailBaseTag: 'always sent',
+      detailHistory: 'Conversation turns',
+      historyRecent: 'last 3 turns',
+      historyDetail: 'full history',
+      historyNoteOff: 'Full history replaces these last 3 turns',
+      historyNoteOn: 'Replaces the last 3 turns used when off',
+      historyNoteDegraded: 'History failed; this request still uses the last 3 turns',
+      historyNoteLoading: 'Reading full history; this request currently uses the last 3 turns',
+      historyNone: 'No earlier turns',
+      historyEmpty: 'No turns available',
+      historyCount: '{turns} turns',
+      historyOmitted: '{turns} older turns compacted',
+      historyTools: '{tools} tool records',
+      historySummary: '{chars}-char summary',
+      turnSingle: 'turn {n}',
+      turnRange: 'turns {from}–{to}',
+      turnList: 'turns {list}',
+      charsValue: '{chars} chars',
       detailTotal: '{chars} · {tokens}',
-      detailNoteOff: 'Nearby context only; no tool calls, no earlier turns',
-      detailNoteOn: 'Whole session: from turn {first}, plus a summary of earlier turns',
+      detailNoteOff: 'Full history off: last 3 turns only, without tools or earlier turns',
+      detailNoteOn: 'Full history on: replaces the last 3 turns with the session digest',
       detailNoteDegraded: 'History unavailable; fell back to nearby turns. The answer is unaffected.',
       ctxSelection: 'selection',
       ctxMessage: 'whole message',
       ctxNeighbors: 'nearby steps',
-      ctxRecent: 'last 3 turns',
-      ctxTurns: 'history turns',
-      ctxTools: 'tool calls',
-      ctxSummary: 'summary',
       collapseAnswer: 'Collapse',
       threadHint: 'Ask once and the passage stays marked in the reply.',
-      threadHintSub: 'Answers are recorded automatically; use 取消记录 to drop one.',
+      threadHintSub: 'Answers are saved under this highlight; removing the highlight deletes them all.',
       generating: 'Generating…',
       presetExplain: 'Explain',
       presetExplainQ: 'Explain this passage',
@@ -381,6 +434,18 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
 .clipchat-card__q .clipchat-card__thumb,.clipchat-card__q .clipchat-card__thumb-img{width:36px}
 .clipchat-card__qsnippets{display:flex;flex-direction:column;gap:6px;margin-top:7px;font-weight:400}
 .clipchat-card__a{position:relative;line-height:1.75;font-size:13.5px;word-break:break-word;padding-left:14px;border-left:2px solid color-mix(in srgb, var(--dsw-alias-state-success-primary,#1f9d63) 30%, transparent)}
+/* A waiting state should read as activity, not as a frozen sentence. The
+   label breathes and three dots wave after it; only opacity and transform
+   animate, so a long answer's layout and paint stay untouched. */
+.clipchat-card__activity{display:inline-flex;align-items:center;gap:5px;font-size:12px;line-height:1.75;color:color-mix(in srgb,var(--dsw-alias-label-secondary,#666) 84%,var(--dsw-alias-state-success-primary,#1f9d63) 16%)}
+.clipchat-card__activity-text{animation:clipchat-breathe 2.2s ease-in-out infinite}
+.clipchat-card__activity-dots{display:inline-flex;align-items:center;gap:2.5px;height:1em;transform:translateY(-1px)}
+.clipchat-card__activity-dot{width:4px;height:4px;border-radius:50%;background:var(--dsw-alias-state-success-primary,#1f9d63);opacity:.3;animation:clipchat-wave 1.25s ease-in-out infinite}
+.clipchat-card__activity-dot:nth-child(2){animation-delay:.16s}
+.clipchat-card__activity-dot:nth-child(3){animation-delay:.32s}
+@keyframes clipchat-breathe{50%{opacity:.72}}
+@keyframes clipchat-wave{0%,60%,100%{opacity:.3;transform:translateY(0)}30%{opacity:1;transform:translateY(-3px)}}
+@media (prefers-reduced-motion:reduce){.clipchat-card__activity-text,.clipchat-card__activity-dot{animation:none}.clipchat-card__activity-dot{opacity:.62}}
 .clipchat-card__a>.clipchat-card__p{margin:0;white-space:pre-wrap}
 .clipchat-card__a>.clipchat-card__p+.clipchat-card__p{margin-top:9px}
 .clipchat-card__h{margin:14px 0 6px;font-size:13.5px;font-weight:600;line-height:1.5;color:var(--dsw-alias-label-primary)}
@@ -435,6 +500,7 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
 .clipchat-card__composer{display:flex;flex-direction:column;gap:6px;padding:8px 16px 10px;border-top:1px solid var(--dsw-alias-border-l3)}
 .clipchat-card__ctx{display:flex;flex-direction:column;gap:6px}
 .clipchat-card__row{display:flex;align-items:flex-end;gap:8px}
+.clipchat-card__composerhint{margin-top:-2px;padding-left:46px;font-size:11px;line-height:1.4;color:var(--dsw-alias-label-secondary,#666);opacity:.62;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;user-select:none}
 .clipchat-card__field{position:relative;flex:1;min-width:0;border:1px solid var(--dsw-alias-border-l3);border-radius:12px;background:color-mix(in srgb,var(--dsw-alias-bg-elevated,#fff) 72%,transparent);transition:border-color .14s ease,box-shadow .14s ease,background .14s ease}
 .clipchat-card__field:hover{border-color:color-mix(in srgb,var(--dsw-alias-label-secondary,#666) 30%,var(--dsw-alias-border-l3))}
 .clipchat-card__field:focus-within{border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary,#1f9d63) 44%,var(--dsw-alias-border-l3));box-shadow:0 0 0 2px color-mix(in srgb,var(--dsw-alias-state-success-primary,#1f9d63) 9%,transparent);background:var(--dsw-alias-bg-elevated,#fff)}
@@ -507,51 +573,59 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
 .clipchat-card__jumpindex{flex:none;color:var(--dsw-alias-label-secondary,#888);font-variant-numeric:tabular-nums}
 .clipchat-card__jumptext{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
-.clipchat-strip{position:relative;display:flex;align-items:center;box-sizing:border-box;margin:0 16px 2px;padding:0 7px 0 9px;height:30px;min-height:30px;line-height:1;border:1px solid transparent;border-radius:8px;transition:background .16s ease,border-color .16s ease}
-.clipchat-strip__title{display:flex;align-items:center;gap:6px;flex:none;cursor:pointer;border-radius:5px;outline-offset:1px}
+.clipchat-strip{position:relative;display:flex;align-items:center;gap:6px;box-sizing:border-box;margin:0 16px 2px;padding:0 7px 0 8px;height:32px;min-height:32px;line-height:1;border:1px solid transparent;border-radius:9px;transition:background .16s ease,border-color .16s ease}
 .clipchat-strip:hover{border-color:var(--dsw-alias-border-l3)}
-.clipchat-strip.is-on{background:color-mix(in srgb, var(--dsw-alias-state-success-primary,#1f9d63) 7%, transparent);border-color:color-mix(in srgb, var(--dsw-alias-state-success-primary,#1f9d63) 26%, transparent)}
 .clipchat-strip.is-degraded{background:color-mix(in srgb, #b0741c 7%, transparent);border-color:color-mix(in srgb, #b0741c 28%, transparent)}
-.clipchat-strip__switch{position:relative;flex:none;width:26px;height:15px;border:1px solid var(--dsw-alias-border-l3);border-radius:999px;background:var(--dsw-alias-bg-sunken,rgba(127,127,127,.08));cursor:pointer;padding:0;transition:background .16s ease,border-color .16s ease}
-.clipchat-strip__switch::after{content:'';position:absolute;top:1px;left:1px;width:11px;height:11px;border-radius:50%;background:var(--dsw-alias-label-secondary,#666);transition:transform .16s ease,background .16s ease}
-.clipchat-strip__switch[aria-checked="true"]{background:color-mix(in srgb, var(--dsw-alias-state-success-primary,#1f9d63) 12%, transparent);border-color:var(--dsw-alias-state-success-primary,#1f9d63)}
-.clipchat-strip__switch[aria-checked="true"]::after{transform:translateX(11px);background:var(--dsw-alias-state-success-primary,#1f9d63)}
-.clipchat-strip__switch:focus-visible{outline:2px solid var(--dsw-alias-state-success-primary,#1f9d63);outline-offset:2px}
-.clipchat-strip__label{font-size:11.5px;font-weight:500;letter-spacing:.01em;color:var(--dsw-alias-label-secondary,#666);white-space:nowrap;cursor:pointer}
-.clipchat-strip.is-on .clipchat-strip__label{color:var(--dsw-alias-state-success-primary,#1f9d63);font-weight:600}
-.clipchat-strip.is-degraded .clipchat-strip__label{color:#b0741c;font-weight:600}
+.clipchat-strip__switch{display:inline-flex;align-items:center;gap:5px;flex:none;height:24px;padding:0 8px;border:1px solid var(--dsw-alias-border-l3);border-radius:999px;background:transparent;color:var(--dsw-alias-label-secondary,#666);cursor:pointer;font:inherit;transition:background .14s ease,border-color .14s ease,color .14s ease,box-shadow .14s ease}
+.clipchat-strip__switch:hover{background:var(--dsw-alias-button-floating-hover);border-color:var(--dsw-alias-border-l2,var(--dsw-alias-border-l3));color:var(--dsw-alias-label-primary)}
+.clipchat-strip__switch:active{transform:scale(.98)}
+.clipchat-strip__switch-dot{width:5px;height:5px;box-sizing:border-box;border:1px solid currentColor;border-radius:50%;background:transparent;opacity:.55;transition:background .14s ease,border-color .14s ease,opacity .14s ease}
+.clipchat-strip__switch-label{font-size:11.5px;font-weight:500;line-height:1;letter-spacing:.01em;white-space:nowrap}
+.clipchat-strip__switch[aria-checked="true"]{color:var(--dsw-alias-label-primary);background:color-mix(in srgb,var(--dsw-alias-bg-elevated,#fff) 88%,var(--dsw-alias-state-success-primary,#1f9d63) 12%);border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary,#1f9d63) 34%,var(--dsw-alias-border-l3));box-shadow:0 1px 2px rgba(0,0,0,.06)}
+.clipchat-strip__switch[aria-checked="true"] .clipchat-strip__switch-dot{background:var(--dsw-alias-state-success-primary,#1f9d63);border-color:var(--dsw-alias-state-success-primary,#1f9d63);opacity:1}
+/* Web search is a different mode from detailed history: keep it visually apart. */
+.clipchat-strip__switch--cap[aria-checked="true"]{border-color:color-mix(in srgb,#2f7cf6 34%,var(--dsw-alias-border-l3));background:color-mix(in srgb,var(--dsw-alias-bg-elevated,#fff) 88%,#2f7cf6 12%)}
+.clipchat-strip__switch--cap[aria-checked="true"] .clipchat-strip__switch-dot{background:#2f7cf6;border-color:#2f7cf6}
+.clipchat-strip__switch.is-warning[aria-checked="true"]{border-color:color-mix(in srgb,#b0741c 42%,var(--dsw-alias-border-l3));background:color-mix(in srgb,var(--dsw-alias-bg-elevated,#fff) 88%,#b0741c 12%)}
+.clipchat-strip__switch.is-warning[aria-checked="true"] .clipchat-strip__switch-dot{background:#b0741c;border-color:#b0741c}
+.clipchat-strip__switch:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2f6fed);outline-offset:2px}
 /* A rule, not punctuation: it separates the control from the value it sets. */
-.clipchat-strip__sep{flex:none;width:1px;height:11px;margin:0 8px;border-radius:1px;background:var(--dsw-alias-border-l3)}
+.clipchat-strip__sep{flex:none;width:1px;height:12px;margin:0 2px 0 1px;border-radius:1px;background:var(--dsw-alias-border-l3)}
 .clipchat-strip__readout{flex:0 1 auto;min-width:0;font-size:11.5px;font-weight:500;line-height:1.3;font-variant-numeric:tabular-nums;letter-spacing:.01em;color:var(--dsw-alias-label-secondary,#666);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.clipchat-strip.is-on .clipchat-strip__readout{color:var(--dsw-alias-state-success-primary,#1f9d63);font-weight:600}
+.clipchat-strip.is-on .clipchat-strip__readout{color:var(--dsw-alias-label-primary);font-weight:600}
 .clipchat-strip.is-degraded .clipchat-strip__readout{color:#b0741c;font-weight:600}
-.clipchat-strip__more{display:inline-flex;align-items:center;gap:3px;flex:none;margin-left:auto;border:0;background:transparent;color:var(--dsw-alias-label-secondary,#666);font:inherit;font-size:10px;line-height:1;padding:3px 5px;border-radius:5px;cursor:pointer;opacity:.6;transition:opacity .12s ease,background .12s ease}
+.clipchat-strip__more{display:inline-flex;align-items:center;gap:3px;flex:none;margin-left:auto;border:0;background:transparent;color:var(--dsw-alias-label-secondary,#666);font:inherit;font-size:10.5px;line-height:1;padding:4px 6px;border-radius:5px;cursor:pointer;opacity:.68;transition:opacity .12s ease,background .12s ease}
 .clipchat-strip__more::after{content:'';width:0;height:0;border-left:3px solid currentColor;border-top:3px solid transparent;border-bottom:3px solid transparent;transform:rotate(90deg);transition:transform .16s ease}
 .clipchat-strip__more[aria-expanded="true"]{opacity:1;background:var(--dsw-alias-button-floating-hover)}
 .clipchat-strip__more[aria-expanded="true"]::after{transform:rotate(-90deg)}
-.clipchat-strip__label,.clipchat-strip__readout{line-height:1}
+.clipchat-strip__switch-label,.clipchat-strip__readout{line-height:1}
 .clipchat-strip__more:hover{opacity:1;background:var(--dsw-alias-button-floating-hover)}
-.clipchat-strip__detail{position:absolute;left:16px;bottom:calc(100% + 6px);z-index:4;width:268px;padding:9px 11px;border:1px solid var(--dsw-alias-border-l3);border-radius:10px;background:color-mix(in srgb,var(--dsw-alias-bg-elevated,#fff) 80%,transparent);-webkit-backdrop-filter:blur(20px) saturate(180%);backdrop-filter:blur(20px) saturate(180%);box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 8px 24px -6px rgba(0,0,0,.18),0 20px 44px -16px rgba(0,0,0,.26),inset 0 1px 0 rgba(255,255,255,.45);opacity:0;transform:translateY(4px) scale(.99);transform-origin:bottom left;pointer-events:none;transition:opacity .14s ease,transform .14s ease}
+.clipchat-strip__detail{position:absolute;left:16px;bottom:calc(100% + 7px);z-index:4;box-sizing:border-box;width:min(336px,calc(100% - 32px));padding:11px 13px 10px;border:1px solid var(--dsw-alias-border-l3);border-radius:12px;background:color-mix(in srgb,var(--dsw-alias-bg-elevated,#fff) 84%,transparent);-webkit-backdrop-filter:blur(20px) saturate(180%);backdrop-filter:blur(20px) saturate(180%);box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 8px 24px -6px rgba(0,0,0,.18),0 20px 44px -16px rgba(0,0,0,.26),inset 0 1px 0 rgba(255,255,255,.45);opacity:0;transform:translateY(4px) scale(.99);transform-origin:bottom left;pointer-events:none;transition:opacity .14s ease,transform .14s ease}
 /* The popover is the strip's sibling inside the composer block, so it opens
    above the input instead of over it and still appears on the strip's hover.
    It never takes the pointer: it closes as soon as the pointer leaves. */
 .clipchat-card__bottom:has(.clipchat-strip:hover) .clipchat-strip__detail,.clipchat-card__bottom:has(.clipchat-strip:focus-within) .clipchat-strip__detail,.clipchat-strip__detail.is-pinned{opacity:1;transform:none}
 @supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){.clipchat-strip__detail,.clipchat-card__modelmenu{background:var(--dsw-alias-bg-elevated,var(--dsw-alias-button-floating-fill))}}
-.clipchat-strip__head{font-size:9.5px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--dsw-alias-label-secondary,#666);opacity:.7;margin-bottom:5px}
-.clipchat-strip__group+.clipchat-strip__group{margin-top:7px;padding-top:7px;border-top:1px dashed var(--dsw-alias-border-l3)}
-.clipchat-strip__grouptag{font-size:9.5px;font-weight:600;letter-spacing:.04em;color:var(--dsw-alias-state-success-primary,#1f9d63);margin-bottom:3px}
-.clipchat-strip__row{display:flex;align-items:baseline;gap:6px;padding:1px 0;font-size:10.5px;line-height:1.45}
+.clipchat-strip__head{font-size:12px;font-weight:650;letter-spacing:.01em;color:var(--dsw-alias-label-primary);margin-bottom:3px}
+.clipchat-strip__lead{margin:3px 0 9px;font-size:11.5px;line-height:1.55;color:var(--dsw-alias-label-secondary,#666);opacity:.82}
+.clipchat-strip__section+.clipchat-strip__section{margin-top:8px;padding-top:9px;border-top:1px solid var(--dsw-alias-border-l3)}
+.clipchat-strip__section-head{display:flex;align-items:center;gap:6px;margin-bottom:5px;min-width:0}
+.clipchat-strip__section-title{font-size:11.5px;font-weight:600;letter-spacing:.01em;color:var(--dsw-alias-label-secondary,#666);white-space:nowrap}
+.clipchat-strip__section-tag,.clipchat-strip__mode{margin-left:auto;flex:none;border-radius:999px;padding:1px 6px;font-size:10px;line-height:1.5;white-space:nowrap}
+.clipchat-strip__section-tag{color:var(--dsw-alias-label-secondary,#666);background:var(--dsw-alias-bg-sunken,rgba(127,127,127,.08))}
+.clipchat-strip__mode{color:var(--dsw-alias-label-secondary,#666);background:var(--dsw-alias-bg-sunken,rgba(127,127,127,.08))}
+.clipchat-strip__mode.is-on{color:var(--dsw-alias-state-success-primary,#1f9d63);background:color-mix(in srgb,var(--dsw-alias-state-success-primary,#1f9d63) 10%,transparent);font-weight:600}
+.clipchat-strip__row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:10px;padding:2px 0;font-size:11.5px;line-height:1.5}
 .clipchat-strip__k{color:var(--dsw-alias-label-secondary,#666);white-space:nowrap}
-.clipchat-strip__k::before{content:'·';margin-right:5px;opacity:.5}
-.clipchat-strip__dots{flex:1;min-width:6px;border-bottom:1px dotted var(--dsw-alias-border-l3);transform:translateY(-3px)}
-.clipchat-strip__v{font-size:10.5px;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary,#666);white-space:nowrap}
-.clipchat-strip__row.is-new .clipchat-strip__k,.clipchat-strip__row.is-new .clipchat-strip__v{color:var(--dsw-alias-state-success-primary,#1f9d63);font-weight:600}
-.clipchat-strip__row.is-off .clipchat-strip__k{text-decoration:line-through;text-decoration-thickness:1px;opacity:.55}
-.clipchat-strip__foot{margin-top:5px;padding-top:5px;border-top:1px solid var(--dsw-alias-border-l3);font-size:10px;line-height:1.5;color:var(--dsw-alias-label-secondary,#666);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.clipchat-strip__foot b{font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-primary)}
-.clipchat-strip.is-on .clipchat-strip__foot b{color:var(--dsw-alias-state-success-primary,#1f9d63)}
-.clipchat-strip.is-degraded .clipchat-strip__foot b{color:#b0741c}
-@media (prefers-reduced-motion:reduce){.clipchat-strip__detail{transition:none}}
+.clipchat-strip__v{font-size:11.5px;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-primary);white-space:nowrap}
+.clipchat-strip__history-main{display:flex;align-items:baseline;gap:10px;margin:2px 0 1px}
+.clipchat-strip__history-range{min-width:0;font-size:12.5px;font-weight:650;line-height:1.45;color:var(--dsw-alias-label-primary);overflow-wrap:anywhere}
+.clipchat-strip__history-count{margin-left:auto;flex:none;font-size:10.5px;line-height:1.5;color:var(--dsw-alias-label-secondary,#666);white-space:nowrap}
+.clipchat-strip__history-meta{font-size:11px;line-height:1.55;color:var(--dsw-alias-label-secondary,#666);overflow-wrap:anywhere}
+.clipchat-strip__history-note{margin-top:5px;font-size:11px;line-height:1.5;color:var(--dsw-alias-label-secondary,#666);opacity:.78}
+.clipchat-strip__history-note.is-on{color:var(--dsw-alias-state-success-primary,#1f9d63);opacity:1}
+.clipchat-strip__foot{margin-top:8px;padding-top:7px;border-top:1px solid var(--dsw-alias-border-l3);font-size:11px;font-weight:600;line-height:1.5;color:var(--dsw-alias-label-secondary,#666);text-align:right;font-variant-numeric:tabular-nums}
+@media (prefers-reduced-motion:reduce){.clipchat-strip__detail,.clipchat-strip__switch,.clipchat-strip__switch-dot{transition:none}.clipchat-strip__switch:active{transform:none}}
 .clipchat-card__footer{display:flex;align-items:center;gap:6px;flex-wrap:wrap;row-gap:6px;padding:7px 16px 12px;min-width:0;background:color-mix(in srgb,var(--dsw-alias-bg-sunken,rgba(127,127,127,.05)) 55%,transparent);border-radius:0 0 14px 14px}
 .clipchat-card__footer>*{flex:none}
 .clipchat-card__footer .clipchat-card__spacer{flex:1 1 0;min-width:4px}
@@ -568,10 +642,12 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
 .clipchat-card__hint{opacity:.6;font-size:12px;line-height:1.5}
 .clipchat-card__notice{padding:10px 12px 12px;opacity:.7;font-size:12px}
 .clipchat-card__note{padding:0 16px 10px}
-.clipchat-actions__btn{border:1px solid var(--dsw-alias-border-l3);background:transparent;color:var(--dsw-alias-label-secondary,#666);font:inherit;font-size:11.5px;cursor:pointer;border-radius:999px;padding:3px 9px;white-space:nowrap;transition:background .12s ease,color .12s ease,border-color .12s ease}
+.clipchat-actions__btn{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;min-height:24px;border:1px solid var(--dsw-alias-border-l3);background:transparent;color:var(--dsw-alias-label-secondary,#666);font:inherit;font-size:11.5px;line-height:1.4;cursor:pointer;border-radius:999px;padding:4px 10px;white-space:nowrap;transition:background .12s ease,color .12s ease,border-color .12s ease}
 .clipchat-actions__btn:hover:not(:disabled){color:var(--dsw-alias-label-primary);background:var(--dsw-alias-button-floating-hover)}
 .clipchat-actions__btn[aria-pressed='true']{color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-border-l2,var(--dsw-alias-border-l3));background:var(--dsw-alias-bg-sunken,rgba(127,127,127,.12))}
 .clipchat-actions__btn:disabled{opacity:.5;cursor:default}
+.clipchat-actions__btn--records{background:var(--dsw-alias-bg-sunken,rgba(127,127,127,.08));font-variant-numeric:tabular-nums;font-weight:600}
+.clipchat-actions__btn--records[aria-expanded='true']{color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-border-l2,var(--dsw-alias-border-l3));background:var(--dsw-alias-button-floating-hover)}
 /* The records panel is the card's other scroll container, so it needs the same
    inset the answer area has: its scrollbar would otherwise sit under the east
    rail too. The 10px comes off the right padding, so a record keeps the 16px
@@ -1207,6 +1283,107 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
       return choices
     }
 
+    /** Key and limits for one passage's interrupted-question draft. */
+    const THREAD_DRAFT_PREFIX = 'dsh-clipchat:thread:'
+    const THREAD_DRAFT_TTL_MS = 24 * 60 * 60 * 1000
+    /** Whether the web switch stays on between cards. */
+    const CAPABILITY_KEY = 'dsh-clipchat:capabilities'
+    let lastAskStartedAt = 0
+
+    /**
+     * Stable localStorage key for one passage's live question.
+     *
+     * The selection can be 2000 characters, so the key carries a 32-bit FNV-1a
+     * hash instead of the text itself.
+     *
+     * @param {string} sessionId - conversation id.
+     * @param {string} nodeKey - chat node key.
+     * @param {string} selection - selected passage.
+     * @returns {string} storage key.
+     */
+    function threadDraftKeyOf(sessionId, nodeKey, selection) {
+      let hash = 2166136261
+      for (let index = 0; index < selection.length; index += 1) {
+        hash ^= selection.charCodeAt(index)
+        hash = Math.imul(hash, 16777619)
+      }
+      return `${THREAD_DRAFT_PREFIX}${sessionId ?? ''}:${nodeKey}:${(hash >>> 0).toString(36)}`
+    }
+
+    /**
+     * Read one draft, ignoring corrupt, stale or completed entries.
+     * @param {string} key - storage key.
+     * @returns {{ question: string, answer: string, status: 'interrupted' | 'done' } | null} the draft.
+     */
+    function readThreadDraft(key) {
+      try {
+        if (typeof window === 'undefined' || window.localStorage === undefined) return null
+        const raw = window.localStorage.getItem(key)
+        if (typeof raw !== 'string' || raw.length === 0) return null
+        const draft = JSON.parse(raw)
+        if (draft === null || typeof draft !== 'object') return null
+        if (typeof draft.question !== 'string' || draft.question.length === 0) return null
+        if (typeof draft.updatedAt !== 'number' || Date.now() - draft.updatedAt > THREAD_DRAFT_TTL_MS) return null
+        if (draft.status === 'done') return null
+        return {
+          question: draft.question,
+          answer: typeof draft.answer === 'string' ? draft.answer : '',
+          status: 'interrupted',
+          ...(typeof draft.highlightId === 'string' ? { highlightId: draft.highlightId } : {}),
+          ...(Number.isFinite(draft.startedAt) ? { startedAt: draft.startedAt, requestQuestion: draft.requestQuestion } : {}),
+        }
+      } catch {
+        return null
+      }
+    }
+
+    /**
+     * Persist the in-flight question so closing the card cannot lose it.
+     * @param {string} key - storage key.
+     * @param {{ question: string, answer: string, status: 'streaming' | 'interrupted' | 'done' }} draft - current draft.
+     */
+    function writeThreadDraft(key, draft) {
+      try {
+        if (typeof window === 'undefined' || window.localStorage === undefined) return
+        window.localStorage.setItem(key, JSON.stringify({ ...draft, updatedAt: Date.now() }))
+      } catch {
+        /* Storage may be full or disabled; the card still works without it. */
+      }
+    }
+
+    /**
+     * Drop the draft once its answer reached the record.
+     * @param {string} key - storage key.
+     */
+    function clearThreadDraft(key) {
+      try {
+        if (typeof window === 'undefined' || window.localStorage === undefined) return
+        window.localStorage.removeItem(key)
+      } catch {
+        /* Ignore: a stale draft is filtered by its status and TTL. */
+      }
+    }
+
+    /** @returns {boolean} the remembered web-switch state. */
+    function storedCapabilityOn() {
+      try {
+        if (typeof window === 'undefined' || window.localStorage === undefined) return false
+        return window.localStorage.getItem(CAPABILITY_KEY) === '1'
+      } catch {
+        return false
+      }
+    }
+
+    /** Remember the web switch for the next card. */
+    function storeCapabilityOn(on) {
+      try {
+        if (typeof window === 'undefined' || window.localStorage === undefined) return
+        window.localStorage.setItem(CAPABILITY_KEY, on === true ? '1' : '0')
+      } catch {
+        /* Storage may be disabled; the switch still works for this card. */
+      }
+    }
+
     /**
      * Model saved on the highlight covering this exact passage, if any.
      * @param {string} nodeKey - chat node key.
@@ -1390,21 +1567,6 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
         selection,
         turns,
       })
-    }
-
-    /**
-     * Drop the newest turn of a record.
-     *
-     * Cancelling 记录 removes the answer just kept, not every answer ever asked
-     * about that passage, so the record survives while it still has turns.
-     *
-     * @param {object | null} record - stored record.
-     * @returns {object | null} the record without its newest turn, or null when it would be empty.
-     */
-    function recordWithoutLastTurn(record) {
-      const turns = Array.isArray(record?.turns) ? record.turns.slice(0, -1) : []
-      if (turns.length === 0) return null
-      return buildRecord({ ...record, turns })
     }
 
     /** @returns {number} how many records the loaded session has. */
@@ -2328,6 +2490,7 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
         case 'body-too-large': return translate('contextTooLong')
         case 'invalid-model': return translate('invalidModel')
         case 'empty-answer': return translate('emptyAnswer')
+        case 'tool-only': return translate('toolOnly')
         case 'attachment-too-many':
         case 'attachment-too-large':
         case 'attachment-unreadable': return translate('attachReadFailed')
@@ -2338,23 +2501,24 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
     }
 
     /**
-     * Rows the toggle's detail popup lists, from the pieces actually sent.
+     * Rows the context popup lists, from the pieces actually sent.
      *
-     * The numbers come from the same values the request carries, so the readout
-     * never claims something the request does not do. `digest` rows are appended
-     * only when detailed mode has a digest to inject.
+     * The base passage context is always present. The history block is either
+     * the recent turns or the full-history digest; detailed mode replaces the
+     * former instead of appending a second copy.
      *
      * @param {object} input - context pieces.
      * @param {string} input.selection - selected passage.
      * @param {string} input.message - visible text of the selected message.
      * @param {{ user: string, before: string, after: string }} input.neighbors - neighbouring steps.
-     * @param {Array<{ user: string, assistant: string }>} input.recent - recent turns.
-     * @param {{ turns: number, tools: number, summaryChars: number, chars: number, tokens: number } | null} [input.stats] - digest stats.
-     * @returns {{ rows: Array<{ id: string, value: string, isNew?: boolean, isOff?: boolean }>, chars: number, tokens: number }} rows and totals.
+     * @param {Array<{ turn?: number, user: string, assistant: string }>} input.recent - recent turns.
+     * @param {{ turns: number, tools: number, summaryChars: number, chars: number, turnNumbers?: number[], firstTurn?: number | null, lastTurn?: number | null, omittedTurns?: number } | null} [input.stats] - digest stats.
+     * @returns {{ rows: Array<{ id: string, value: number }>, history: object, chars: number, tokens: number }} base rows, active history, and totals.
      */
     function contextRowsOf({ selection, message, neighbors, recent, stats }) {
       const text = (value) => (typeof value === 'string' ? value.length : 0)
-      const recentChars = (Array.isArray(recent) ? recent : [])
+      const recentList = Array.isArray(recent) ? recent : []
+      const recentChars = recentList
         .reduce((total, turn) => total + text(turn?.user) + text(turn?.assistant), 0)
       const neighborChars = text(neighbors?.user) + text(neighbors?.before) + text(neighbors?.after)
 
@@ -2362,24 +2526,43 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
         { id: 'selection', value: text(selection) },
         { id: 'message', value: text(message) },
         { id: 'neighbors', value: neighborChars },
-        { id: 'recent', value: recentChars },
       ]
-      let chars = rows.reduce((total, row) => total + row.value, 0)
-      let tokens = Math.round(chars / CHARS_PER_TOKEN)
+      const baseChars = rows.reduce((total, row) => total + row.value, 0)
 
-      if (stats !== null && stats !== undefined) {
-        // Detailed mode replaces the recent turns with the digest.
-        for (const row of rows) {
-          if (row.id === 'recent') row.isOff = true
+      const digest = stats !== null && stats !== undefined
+      const recentNumbers = recentList
+        .map((turn) => turn?.turn)
+        .filter((turn) => Number.isFinite(turn))
+      const digestNumbers = Array.isArray(stats?.turnNumbers)
+        ? stats.turnNumbers.filter((turn) => Number.isFinite(turn))
+        : []
+      const history = digest
+        ? {
+          mode: 'detail',
+          chars: stats.chars,
+          turns: stats.turns,
+          turnNumbers: digestNumbers,
+          firstTurn: Number.isFinite(stats.firstTurn) ? stats.firstTurn : null,
+          lastTurn: Number.isFinite(stats.lastTurn) ? stats.lastTurn : null,
+          tools: stats.tools,
+          summaryChars: stats.summaryChars,
+          omittedTurns: Number.isFinite(stats.omittedTurns) ? stats.omittedTurns : 0,
         }
-        rows.push({ id: 'turns', value: stats.turns, isNew: true, unit: 'turns' })
-        rows.push({ id: 'tools', value: stats.tools, isNew: true, unit: 'times' })
-        rows.push({ id: 'summary', value: stats.summaryChars, isNew: true })
-        chars += stats.chars
-        tokens = Math.round(chars / CHARS_PER_TOKEN)
-      }
+        : {
+          mode: 'recent',
+          chars: recentChars,
+          turns: recentList.length,
+          turnNumbers: recentNumbers,
+          firstTurn: recentNumbers.length > 0 ? recentNumbers[0] : null,
+          lastTurn: recentNumbers.length > 0 ? recentNumbers[recentNumbers.length - 1] : null,
+          tools: 0,
+          summaryChars: 0,
+          omittedTurns: 0,
+        }
+      const chars = baseChars + history.chars
+      const tokens = Math.round(chars / CHARS_PER_TOKEN)
 
-      return { rows, chars, tokens }
+      return { rows, history, chars, tokens }
     }
 
     /**
@@ -3142,6 +3325,7 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
         question,
         answer: typeof answer === 'string' ? answer : '',
         streaming: options.streaming === true,
+        status: typeof options.status === 'string' ? options.status : '',
         error: typeof options.error === 'string' ? options.error : '',
         attachments: Array.isArray(options.attachments) ? options.attachments : [],
         snippets: Array.isArray(options.snippets) ? options.snippets : [],
@@ -3170,17 +3354,6 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
         if (byId || bySelection) ids.push(entry.id)
       }
       return ids
-    }
-
-    /**
-     * Label for the record toggle: an unsaved answer offers 记录, a saved one
-     * offers 取消记录 so the automatic save can be undone.
-     * @param {string | null} savedRecordId - id of the record saved for this answer.
-     * @param {(key: string) => string} translate - locale binder.
-     * @returns {string} button label.
-     */
-    function recordToggleLabel(savedRecordId, translate) {
-      return savedRecordId === null ? translate('record') : translate('unrecord')
     }
 
     /** Quick asks are inert while streaming or when no passage was read. */
@@ -3525,6 +3698,7 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
       if (current !== null && current !== undefined && typeof current.question === 'string' && current.question.length > 0) {
         turns.push(turnOf(current.question, current.answer, {
           streaming: current.streaming,
+          status: current.status,
           error: current.error,
         }))
       }
@@ -3675,35 +3849,62 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
     }
 
     function ClipCard(props) {
-      const { selection, nodeKey, anchor, dismiss, translate, sessionId, useChat, inputActions, initialHighlightId } = props
+      const { selection, nodeKey, anchor, dismiss, translate, useChat, inputActions, initialHighlightId } = props
+      const [sessionId] = React.useState(() => props.sessionId ?? currentSessionIdOf())
       const textareaRef = React.useRef(null)
       const threadRef = React.useRef(null)
       const cardRef = React.useRef(null)
       const controllerRef = React.useRef(null)
       const requestIdRef = React.useRef(0)
       const aliveRef = React.useRef(true)
-      const [loadedRecord] = React.useState(() => initialHighlightId === null || initialHighlightId === undefined
+      const composingRef = React.useRef(false)
+      const compositionTimerRef = React.useRef(null)
+      /** A cancelled highlight must not be resurrected by an in-flight answer. */
+      const discardedRef = React.useRef(false)
+      const [loadedRecord, setLoadedRecord] = React.useState(() => initialHighlightId === null || initialHighlightId === undefined
         ? null
         : recordForHighlight(initialHighlightId, selection))
+      // An interrupted ask survives a card close: the question and its partial
+      // answer are kept locally, then restored as the newest thread turn.
+      const [threadKey] = React.useState(() => threadDraftKeyOf(sessionId, nodeKey, selection))
+      const [restoredThread, setRestoredThread] = React.useState(() => {
+        const draft = readThreadDraft(threadKey)
+        if (draft === null) return null
+        const stored = Array.isArray(loadedRecord?.turns) ? loadedRecord.turns : []
+        if (stored.some((turn) => turn?.question === (draft.requestQuestion ?? draft.question)
+          && (draft.startedAt === undefined || turn.createdAt === draft.startedAt))) {
+          clearThreadDraft(threadKey)
+          return null
+        }
+        return draft
+      })
       // The composer always starts empty: a recalled record is already shown as
       // a turn by `threadTurns`, so seeding the draft repeated the old question
       // in the input box as if it were still unsent.
       const [draft, setDraft] = React.useState('')
-      const [answer, setAnswer] = React.useState('')
+      const [answer, setAnswer] = React.useState(() => restoredThread?.answer ?? '')
       // A recalled record already carries the usage of its newest turn; seeding
       // the footer from it is what stops a reopened card from saying "token —".
       // `tokens` is the running total of every completed round in this card;
       // `liveTokens` is the one still streaming, added in for display only.
       const [tokens, setTokens] = React.useState(() => initialTokensOf(loadedRecord))
       const [liveTokens, setLiveTokens] = React.useState(null)
-      // The usage of the round that just finished, so re-keeping the answer
-      // stores that round's numbers instead of the card's running total.
-      const [answeredUsage, setAnsweredUsage] = React.useState(null)
-      const [error, setError] = React.useState('')
+      const [error, setError] = React.useState(() => (
+        restoredThread === null || restoredThread.highlightId !== undefined ? '' : translate('threadRestored')
+      ))
+      const [recovering, setRecovering] = React.useState(() => restoredThread?.highlightId !== undefined)
       const [streaming, setStreaming] = React.useState(false)
-      const [asked, setAsked] = React.useState(null)
+      const [asked, setAsked] = React.useState(() => restoredThread?.question ?? null)
+      const [toolStatus, setToolStatus] = React.useState('')
       const [askedFiles, setAskedFiles] = React.useState([])
       const [askedSnippets, setAskedSnippets] = React.useState([])
+      /** The question currently on the wire, kept in a ref for unmount cleanup. */
+      const draftQuestionRef = React.useRef(null)
+      const draftIdentityRef = React.useRef(null)
+      /** Latest streamed answer, mirrored so a close can persist it. */
+      const draftAnswerRef = React.useRef(restoredThread?.answer ?? '')
+      /** Pending throttled localStorage write. */
+      const draftTimerRef = React.useRef(null)
       const [history, setHistory] = React.useState([])
       /** Latest committed history, so an append can tell which turn fell off. */
       const historyRef = React.useRef([])
@@ -3722,12 +3923,12 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
       const [recordsOpen, setRecordsOpen] = React.useState(false)
       const [insertState, setInsertState] = React.useState('idle')
       const [copiedTurn, setCopiedTurn] = React.useState(null)
-      // The record kept for the current answer; an answer is kept by default.
-      const [savedRecordId, setSavedRecordId] = React.useState(() => loadedRecord?.id ?? null)
       const [openRecordId, setOpenRecordId] = React.useState(null)
       const [locateFailed, setLocateFailed] = React.useState(false)
       // Detailed mode: off by default, and its digest is fetched on demand.
       const [detail, setDetail] = React.useState(false)
+      // Web search and host tools: off by default for every card.
+      const [capabilities, setCapabilities] = React.useState(storedCapabilityOn)
       const [detailDigest, setDetailDigest] = React.useState(null)
       const [detailState, setDetailState] = React.useState('idle')
       const [detailOpen, setDetailOpen] = React.useState(false)
@@ -3752,6 +3953,53 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
       const modelMenuRef = React.useRef(null)
       const modelBtnRef = React.useRef(null)
       const [, bumpRecords] = React.useState(0)
+
+      // Persist the web switch so opening the next card keeps the mode.
+      React.useEffect(() => {
+        storeCapabilityOn(capabilities)
+      }, [capabilities])
+
+      /** Keep the latest partial answer after an interruption. */
+      const persistInterruptedDraft = () => {
+        if (draftQuestionRef.current === null) return
+        if (draftTimerRef.current !== null) {
+          clearTimeout(draftTimerRef.current)
+          draftTimerRef.current = null
+        }
+        writeThreadDraft(threadKey, {
+          ...draftIdentityRef.current,
+          question: draftQuestionRef.current,
+          answer: draftAnswerRef.current,
+          status: 'interrupted',
+        })
+      }
+
+      /** Drop the draft once the completed answer reached the record. */
+      const finishDraft = () => {
+        draftQuestionRef.current = null
+        draftAnswerRef.current = ''
+        if (draftTimerRef.current !== null) {
+          clearTimeout(draftTimerRef.current)
+          draftTimerRef.current = null
+        }
+        clearThreadDraft(threadKey)
+      }
+
+      /** Throttle draft writes so a long answer does not hit storage per token. */
+      const scheduleDraftWrite = () => {
+        if (draftTimerRef.current !== null) return
+        draftTimerRef.current = setTimeout(() => {
+          draftTimerRef.current = null
+          if (draftQuestionRef.current === null) return
+          writeThreadDraft(threadKey, {
+            ...draftIdentityRef.current,
+            question: draftQuestionRef.current,
+            answer: draftAnswerRef.current,
+            status: 'streaming',
+          })
+        }, 400)
+        draftTimerRef.current.unref?.()
+      }
 
       // Card geometry. A gesture paints the live box straight onto the DOM and
       // React only hears about it once the gesture ends: a setState per pointer
@@ -4156,15 +4404,115 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
 
       React.useEffect(() => () => {
         aliveRef.current = false
-        controllerRef.current?.abort()
         controllerRef.current = null
+        if (draftTimerRef.current !== null) {
+          clearTimeout(draftTimerRef.current)
+          draftTimerRef.current = null
+        }
+        if (compositionTimerRef.current !== null) {
+          clearTimeout(compositionTimerRef.current)
+          compositionTimerRef.current = null
+        }
+        if (draftQuestionRef.current !== null) {
+          writeThreadDraft(threadKey, {
+            ...draftIdentityRef.current,
+            question: draftQuestionRef.current,
+            answer: draftAnswerRef.current,
+            status: 'interrupted',
+          })
+        }
         // A card that is dismissed mid-gesture must not leave the whole page
         // un-selectable or wearing a resize cursor.
         unlockBody()
         if (settleTimerRef.current !== null) clearTimeout(settleTimerRef.current)
         settleTimerRef.current = null
         fitLoopRef.current += 1
-      }, [])
+      }, [threadKey])
+
+      // The host keeps an ask running even when the page itself reloaded.
+      // Poll its answer slot and turn the finished text into a normal record.
+      React.useEffect(() => {
+        if (restoredThread === null) return undefined
+        const highlightId = restoredThread.highlightId ?? initialHighlightId ?? highlightIdFor(nodeKey, selection, anchor)
+        const session = sessionId
+        if (highlightId === null || session === null) return undefined
+        const controller = new AbortController()
+        const query = new URLSearchParams({ sessionId: session, highlightId })
+        if (restoredThread.startedAt !== undefined) query.set('startedAt', String(restoredThread.startedAt))
+        const question = restoredThread.requestQuestion ?? restoredThread.question
+        const showRecord = (record) => {
+          const newest = record.turns.at(-1)
+          setLoadedRecord(record)
+          setAnswered({ question: newest.question, answer: newest.answer })
+          setTokens(initialTokensOf(record))
+          setAsked(null)
+          setAnswer('')
+        }
+        let alive = true
+        let timer = null
+        let attempts = 0
+        const poll = async () => {
+          const local = recordForHighlight(highlightId, selection)
+          if (local?.turns.some((turn) => turn.question === question && turn.createdAt === restoredThread.startedAt)) {
+            showRecord(local)
+            finishDraft()
+            setRecovering(false)
+            setError('')
+            return
+          }
+          attempts += 1
+          try {
+            const payload = await fetchJson(
+              `${ANSWER_PATH}?${query}`,
+              controller.signal,
+            )
+            if (!alive) return
+            if (payload?.available === true && payload.question === question) {
+              if (payload.status === 'done' && typeof payload.answer === 'string' && payload.answer.length > 0) {
+                const recordId = keepAnswer(question, payload.answer, payload.usage ?? undefined,
+                  normalizeModelRoute(payload), highlightId, restoredThread.startedAt)
+                const fresh = recordId === null ? null : records.get(recordId)
+                if (fresh) {
+                  showRecord(fresh)
+                  finishDraft()
+                } else {
+                  setAnswer(payload.answer)
+                  writeThreadDraft(threadKey, { ...restoredThread, answer: payload.answer })
+                }
+                setRecovering(false)
+                setError('')
+                return
+              }
+              if (payload.status === 'error') {
+                setAnswer(payload.answer || restoredThread.answer)
+                setRecovering(false)
+                setError(typeof payload.error === 'string' && payload.error.length > 0
+                  ? payload.error
+                  : translate('threadRestored'))
+                return
+              }
+              if (payload.status === 'streaming') {
+                attempts = 0
+                setAnswer(payload.answer || restoredThread.answer)
+              }
+            }
+          } catch {
+            /* An unavailable connection can recover on the next poll. */
+          }
+          if (!alive) return
+          if (attempts < 120) timer = setTimeout(poll, 1000)
+          else {
+            setRecovering(false)
+            setError(translate('threadRestored'))
+          }
+        }
+        void poll()
+        return () => {
+          alive = false
+          controller.abort()
+          if (timer !== null) clearTimeout(timer)
+        }
+      }, [restoredThread, initialHighlightId, nodeKey, selection, anchor, sessionId])
 
       // Clear the per-turn “copied” label after a moment.
       React.useEffect(() => {
@@ -4324,6 +4672,7 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
               setError(errorMessageOf(payload, translate))
               setStreaming(false)
             }
+            persistInterruptedDraft()
             return
           }
 
@@ -4333,6 +4682,7 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
               setError(translate('failed'))
               setStreaming(false)
             }
+            persistInterruptedDraft()
             return
           }
 
@@ -4340,6 +4690,7 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
           const textDecoder = new TextDecoder()
           let text = ''
           let failed = false
+          let completed = false
           let usage = null
           let route = null
           const consume = (frames) => {
@@ -4347,10 +4698,36 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
               if (frame.type === 'meta') {
                 const seen = normalizeModelRoute({ provider: frame.provider, model: frame.model })
                 if (seen !== null) route = seen
-                if (current() && seen !== null) setMeta(seen)
+                if (current() && seen !== null) {
+                  setMeta(frame.fallback === true ? { ...seen, fallback: true } : seen)
+                }
               } else if (frame.type === 'delta' && typeof frame.text === 'string') {
                 text += frame.text
-                if (current()) setAnswer(text)
+                draftAnswerRef.current = text
+                scheduleDraftWrite()
+                if (current()) {
+                  setAnswer(text)
+                  setToolStatus('')
+                }
+              } else if (frame.type === 'tool') {
+                if (current()) {
+                  if (frame.phase === 'start') {
+                    const names = Array.isArray(frame.names) ? frame.names : []
+                    setToolStatus(names.includes('web_search')
+                      ? translate('searching')
+                      : (names.length > 0 ? fillTemplate(translate('toolRunning'), { name: names[0] }) : ''))
+                  } else if (frame.phase === 'done') {
+                    setToolStatus(translate('thinking'))
+                  }
+                }
+              } else if (frame.type === 'progress') {
+                if (current()) {
+                  const seconds = Math.max(1, Math.round((Number(frame.elapsedMs) || 0) / 1000))
+                  const key = frame.phase === 'search'
+                    ? 'searchElapsed'
+                    : (seconds > 15 ? 'answerSlow' : 'answerElapsed')
+                  setToolStatus(fillTemplate(translate(key), { seconds }))
+                }
               } else if (frame.type === 'usage') {
                 const seen = frame.usage ?? frame
                 usage = {
@@ -4358,8 +4735,11 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
                   output: seen.outputTokens ?? seen.output ?? 0,
                 }
                 if (current()) setLiveTokens(usage)
+              } else if (frame.type === 'done') {
+                completed = true
               } else if (frame.type === 'error') {
                 failed = true
+                if (current()) setToolStatus('')
                 // The code, not the host's wording, decides what the card says:
                 // a known code gets the card's own language, an unknown one
                 // keeps the message the host sent.
@@ -4379,29 +4759,39 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
           consume(decoder.push(textDecoder.decode()))
 
           if (current()) setStreaming(false)
-          if (current() && !failed && text.length === 0) setError(translate('failed'))
-          if (current() && !failed && text.length > 0) {
-            setDraft('')
-            setAsked(null)
-            setAnswered({ question: request.question, answer: text })
-            // Keeping the answer is the default; the 记录 button turns into its
-            // cancel affordance so a throwaway question can still be dropped.
-            setSavedRecordId(keepAnswer(request.question, text, usage, route))
-            setTokens((previous) => addUsage(previous, normalizeUsage(usage)))
-            setLiveTokens(null)
-            setAnsweredUsage(normalizeUsage(usage))
-            const nextHistory = [
-              ...historyRef.current,
-              { role: 'user', text: display.question, attachments: display.files, snippets: display.snippets },
-              { role: 'assistant', text, usage },
-            ]
-            const trimmed = nextHistory.slice(-HISTORY_LIMIT)
-            revokeDroppedUrls(historyRef.current, trimmed)
-            historyRef.current = trimmed
-            setHistory(trimmed)
+          if (!failed && (!completed || text.length === 0)) {
+            if (current()) setError(translate('failed'))
+            persistInterruptedDraft()
+          }
+          if (failed) persistInterruptedDraft()
+          if (!failed && completed && text.length > 0) {
+            const visibleSession = currentSessionIdOf()
+            if (visibleSession !== null && visibleSession !== request.sessionId) return
+            // Persist even when the card was closed mid-answer: the record is
+            // what makes the completed reply reappear on the next open.
+            const identity = draftIdentityRef.current
+            keepAnswer(identity.requestQuestion, text, usage, route, request.highlightId, identity.startedAt)
+            finishDraft()
+            if (current()) {
+              setDraft('')
+              setAsked(null)
+              setAnswered({ question: request.question, answer: text })
+              setTokens((previous) => addUsage(previous, normalizeUsage(usage)))
+              setLiveTokens(null)
+              const nextHistory = [
+                ...historyRef.current,
+                { role: 'user', text: display.question, attachments: display.files, snippets: display.snippets },
+                { role: 'assistant', text, usage },
+              ]
+              const trimmed = nextHistory.slice(-HISTORY_LIMIT)
+              revokeDroppedUrls(historyRef.current, trimmed)
+              historyRef.current = trimmed
+              setHistory(trimmed)
+            }
           }
         } catch (thrown) {
           if (requestIdRef.current !== requestId) return
+          persistInterruptedDraft()
           if (thrown?.name === 'AbortError') {
             if (current()) {
               setStreaming(false)
@@ -4426,8 +4816,9 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
        * @param {Array<object>} snippetList - folded pastes as the bubble should show them.
        */
       const submit = (question, attachments = [], displayFiles = [], snippetList = []) => {
-        if (streaming) return
+        if (streaming || recovering) return
         if (question.length === 0 && attachments.length === 0 && snippetList.length === 0) return
+        discardedRef.current = false
 
         const chat = { nodes, timeline, locations }
         const node = typeof nodes?.get === 'function' ? nodes.get(nodeKey) : undefined
@@ -4439,9 +4830,11 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
         const recent = recentTurnsOf(chat, nodeKey, RECENT_LIMIT)
         const neighbors = neighborContextOf(chat, nodeKey)
         const turn = nodeTurn(node)
+        setRestoredThread(null)
 
         // Asking is the commit signal: the passage is highlighted on first ask.
-        const highlightId = askHighlightId({ highlighted, anchor, model, add: addHighlight })
+        const highlightId = initialHighlightId ?? highlightIdFor(nodeKey, selection, anchor)
+          ?? askHighlightId({ highlighted, anchor, model, add: addHighlight })
         if (highlightId !== null) setHighlighted(true)
 
         controllerRef.current?.abort()
@@ -4459,6 +4852,18 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
         setAsked(question)
         setAskedFiles(displayFiles)
         setAskedSnippets(snippetList)
+        setToolStatus(capabilities ? translate('searching') : '')
+        const requestQuestion = composedQuestion || '请看附件后回答。'
+        lastAskStartedAt = Math.max(Date.now(), lastAskStartedAt + 1)
+        draftIdentityRef.current = { highlightId, startedAt: lastAskStartedAt, requestQuestion }
+        draftQuestionRef.current = question || requestQuestion
+        draftAnswerRef.current = ''
+        writeThreadDraft(threadKey, {
+          ...draftIdentityRef.current,
+          question: draftQuestionRef.current,
+          answer: '',
+          status: 'streaming',
+        })
         setDraft('')
         commitFiles([])
         setSnippets([])
@@ -4467,7 +4872,6 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
         setAnswer('')
         setError('')
         setLiveTokens(null)
-        setAnsweredUsage(null)
         setInsertState('idle')
         setAnswered(null)
 
@@ -4480,7 +4884,10 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
           neighbors,
           history,
           question: composedQuestion,
+          highlightId,
+          startedAt: lastAskStartedAt,
         }
+        if (capabilities) request.capabilities = true
         if (attachments.length > 0) request.attachments = attachments
         if (model !== null) request.model = model
         // Detailed mode only changes the request when the digest actually
@@ -4499,7 +4906,7 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
        * dropped by the `sending` flag rather than starting a second ask.
        */
       const send = async (questionOverride) => {
-        if (streaming || sendingRef.current) return
+        if (streaming || recovering || sendingRef.current) return
         const question = (typeof questionOverride === 'string' ? questionOverride : draft).trim()
         if (question.length === 0 && files.length === 0 && snippets.length === 0) return
         sendingRef.current = true
@@ -4663,17 +5070,22 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
        * @param {{ provider: string, model: string } | null} route - the route that answered.
        * @returns {string | null} the stored record id.
        */
-      const keepAnswer = (question, answer, usage, route) => {
-        const highlightId = highlightIdFor(nodeKey, selection, anchor)
+      const keepAnswer = (question, answer, usage, route,
+        highlightId = highlightIdFor(nodeKey, selection, anchor), createdAt) => {
+        if (discardedRef.current) return null
         // One record per highlight: a second question about the same passage
         // appends a turn instead of creating a second record.
         const existing = highlightId === null ? null : recordForHighlight(highlightId, selection)
+        if (createdAt !== undefined && existing?.turns.some((turn) => (
+          turn.createdAt === createdAt && turn.question === question
+        ))) return existing.id
         const turn = normalizeTurn({
           question,
           answer,
           provider: route?.provider ?? meta?.provider ?? model?.provider,
           model: route?.model ?? meta?.model ?? model?.model,
           usage: usage ?? undefined,
+          createdAt,
         })
         if (turn === null) return null
         const entry = recordWithTurn(existing, turn, selection, highlightId ?? undefined)
@@ -4681,31 +5093,6 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
         addRecord(entry, sessionId)
         bumpRecords((value) => value + 1)
         return entry.id
-      }
-
-      /**
-       * Keep the current answer, or drop just the answer it was kept as.
-       *
-       * The footer disables this button when there is neither a saved record nor
-       * an answer, so the handler always has one of the two to act on.
-       */
-      const toggleRecord = () => {
-        if (savedRecordId !== null) {
-          const entry = records.get(savedRecordId)
-          const trimmed = recordWithoutLastTurn(entry)
-          if (trimmed === null) {
-            if (removeRecord(savedRecordId, sessionId)) {
-              setSavedRecordId(null)
-              bumpRecords((value) => value + 1)
-            }
-            return
-          }
-          // The passage keeps its earlier answers; only the newest one goes.
-          addRecord(trimmed, sessionId)
-          bumpRecords((value) => value + 1)
-          return
-        }
-        setSavedRecordId(keepAnswer(answered.question, answered.answer, answeredUsage, meta))
       }
 
       /**
@@ -4747,7 +5134,8 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
       const visibleTurns = () => threadTurns(
         history,
         asked === null ? null : turnOf(asked, answer, {
-          streaming,
+          streaming: streaming || recovering,
+          status: toolStatus,
           error,
           attachments: askedFiles,
           snippets: askedSnippets,
@@ -4842,10 +5230,44 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
         )
       }
 
+      /** Hold the IME guard through candidate confirmation, not just composition. */
+      const onCompositionStart = () => {
+        composingRef.current = true
+        if (compositionTimerRef.current !== null) {
+          clearTimeout(compositionTimerRef.current)
+          compositionTimerRef.current = null
+        }
+      }
+
+      const onCompositionEnd = () => {
+        composingRef.current = true
+        if (compositionTimerRef.current !== null) clearTimeout(compositionTimerRef.current)
+        compositionTimerRef.current = setTimeout(() => {
+          composingRef.current = false
+          compositionTimerRef.current = null
+        }, IME_ENTER_GRACE_MS)
+      }
+
       const onKeyDown = (event) => {
-        // Enter sends, except while an IME composition is confirming.
-        if (event.isComposing === true || event.nativeEvent?.isComposing === true) return
+        // Enter sends, except while an IME composition is confirming or in the
+        // short window after compositionend. Some browsers report both flags as
+        // false on the candidate-confirming Enter, so the ref is the backstop.
+        const composing = event.isComposing === true
+          || event.nativeEvent?.isComposing === true
+          || event.keyCode === 229
+          || event.nativeEvent?.keyCode === 229
+        if (composing) return
         if (event.key === 'Enter' && event.shiftKey !== true) {
+          if (composingRef.current) {
+            event.preventDefault()
+            event.stopPropagation()
+            composingRef.current = false
+            if (compositionTimerRef.current !== null) {
+              clearTimeout(compositionTimerRef.current)
+              compositionTimerRef.current = null
+            }
+            return
+          }
           event.preventDefault()
           send()
         }
@@ -4858,9 +5280,17 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
       const modelChoices = modelChoicesOf(modelList, model)
       const currentModelKey = modelKeyOf(model)
       const currentChoice = modelChoices.find((choice) => choice.key === currentModelKey)
-      const modelLabel = currentModelKey === FOLLOW_MODEL
-        ? translate('followModel')
-        : currentChoice?.name ?? model?.model ?? currentModelKey
+      const metaChoice = meta === null
+        ? null
+        : modelList.find((entry) => entry.provider === meta.provider && entry.model === meta.model)
+      const actualModelLabel = meta === null
+        ? null
+        : (metaChoice?.name ?? `${meta.provider}/${meta.model}`)
+      const modelLabel = meta?.fallback === true && actualModelLabel !== null
+        ? `${actualModelLabel} · ${translate('fastRoute')}`
+        : (currentModelKey === FOLLOW_MODEL
+          ? translate('followModel')
+          : currentChoice?.name ?? model?.model ?? currentModelKey)
       const recordEntries = recordList()
       const turns = visibleTurns()
       const presetEntries = presetList(translate)
@@ -4889,58 +5319,88 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
         ? translate('detailNoteOff')
         : stripState === 'degraded' || stripState === 'loading'
           ? translate('detailNoteDegraded')
-          : fillTemplate(translate('detailNoteOn'), { first: detailStats?.firstTurn ?? '—' })
+          : translate('detailNoteOn')
 
-      /** One row of the popup: label, dotted leader, value. */
-      const stripRow = (id, label, value, flags = {}) => h('div', {
+      const contextHistory = stripRows.history
+      const historyMode = contextHistory.mode === 'detail' ? translate('historyDetail') : translate('historyRecent')
+      const historyNote = detail && !detailUsable
+        ? (detailState === 'loading' ? translate('historyNoteLoading') : translate('historyNoteDegraded'))
+        : (contextHistory.mode === 'detail' ? translate('historyNoteOn') : translate('historyNoteOff'))
+      const historyNumbers = [...new Set((Array.isArray(contextHistory.turnNumbers) ? contextHistory.turnNumbers : [])
+        .filter((turn) => Number.isFinite(turn)))].sort((left, right) => left - right)
+      let historyRange = contextHistory.turns > 0
+        ? fillTemplate(translate('historyCount'), { turns: contextHistory.turns })
+        : (contextHistory.mode === 'detail' ? translate('historyEmpty') : translate('historyNone'))
+      if (historyNumbers.length === 1) {
+        historyRange = fillTemplate(translate('turnSingle'), { n: historyNumbers[0] })
+      } else if (historyNumbers.length > 1) {
+        const contiguous = historyNumbers.every((turn, index) => (
+          index === 0 || turn === historyNumbers[index - 1] + 1
+        ))
+        historyRange = contiguous
+          ? fillTemplate(translate('turnRange'), {
+            from: historyNumbers[0],
+            to: historyNumbers[historyNumbers.length - 1],
+          })
+          : fillTemplate(translate('turnList'), { list: historyNumbers.join('、') })
+      }
+      const historyCount = contextHistory.turns > 0 && historyNumbers.length > 0
+        ? fillTemplate(translate('historyCount'), { turns: contextHistory.turns })
+        : null
+      const historyMeta = [
+        fillTemplate(translate('charsValue'), { chars: contextHistory.chars.toLocaleString() }),
+        contextHistory.mode === 'detail' && contextHistory.tools > 0
+          ? fillTemplate(translate('historyTools'), { tools: contextHistory.tools })
+          : null,
+        contextHistory.mode === 'detail' && contextHistory.summaryChars > 0
+          ? fillTemplate(translate('historySummary'), { chars: contextHistory.summaryChars.toLocaleString() })
+          : null,
+        contextHistory.mode === 'detail' && contextHistory.omittedTurns > 0
+          ? fillTemplate(translate('historyOmitted'), { turns: contextHistory.omittedTurns })
+          : null,
+      ].filter((item) => item !== null)
+
+      /** One row of the popup: label on the left, measured value on the right. */
+      const stripRow = (id, label, value) => h('div', {
         key: id,
-        className: `clipchat-strip__row${flags.isNew === true ? ' is-new' : ''}${flags.isOff === true ? ' is-off' : ''}`,
+        className: 'clipchat-strip__row',
       },
         h('span', { className: 'clipchat-strip__k' }, label),
-        h('span', { className: 'clipchat-strip__dots' }),
         h('span', { className: 'clipchat-strip__v' }, value))
 
       const stripLabelOf = {
         selection: translate('ctxSelection'),
         message: translate('ctxMessage'),
         neighbors: translate('ctxNeighbors'),
-        recent: translate('ctxRecent'),
-        turns: translate('ctxTurns'),
-        tools: translate('ctxTools'),
-        summary: translate('ctxSummary'),
       }
 
-      /** One popup row, with its unit spelled out. */
+      /** One base-context row, with its unit spelled out. */
       const stripRowOf = (row) => stripRow(
         row.id,
         stripLabelOf[row.id] ?? row.id,
-        row.unit === 'turns' ? `${row.value} 轮`
-          : row.unit === 'times' ? `${row.value} 次`
-            : `${row.value.toLocaleString()} 字`,
-        row,
+        fillTemplate(translate('charsValue'), { chars: row.value.toLocaleString() }),
       )
+
+      const stripSwitch = (kind, labelKey, hintKey, checked, toggle, state = 'off') => h('button', {
+        type: 'button',
+        className: `clipchat-strip__switch${kind === 'cap' ? ' clipchat-strip__switch--cap' : ''}`
+          + `${kind === 'detail' && (state === 'loading' || state === 'degraded') ? ' is-warning' : ''}`,
+        role: 'switch',
+        'aria-checked': checked,
+        'aria-label': translate(hintKey),
+        title: translate(hintKey),
+        onMouseDown: (event) => event.preventDefault(),
+        onClick: toggle,
+      },
+        h('span', { className: 'clipchat-strip__switch-dot', 'aria-hidden': 'true' }),
+        h('span', { className: 'clipchat-strip__switch-label' }, translate(labelKey)))
 
       const detailStrip = h('div', {
         className: `clipchat-strip${stripState === 'on' ? ' is-on' : ''}${stripState === 'degraded' || stripState === 'loading' ? ' is-degraded' : ''}`,
         title: stripNote,
       },
-        // The switch and its label are one control: clicking either flips it,
-        // and the rule after them separates the control from its value.
-        h('span', { className: 'clipchat-strip__title' },
-          h('button', {
-            type: 'button',
-            className: 'clipchat-strip__switch',
-            role: 'switch',
-            'aria-checked': detail,
-            'aria-label': translate('detailHint'),
-            onMouseDown: (event) => event.preventDefault(),
-            onClick: () => setDetail((on) => !on),
-          }),
-          h('span', {
-            className: 'clipchat-strip__label',
-            onMouseDown: (event) => event.preventDefault(),
-            onClick: () => setDetail((on) => !on),
-          }, translate('detail'))),
+        stripSwitch('detail', 'detail', 'detailHint', detail, () => setDetail((on) => !on), stripState),
+        stripSwitch('cap', 'capability', 'capabilityHint', capabilities, () => setCapabilities((on) => !on)),
         h('span', { className: 'clipchat-strip__sep', 'aria-hidden': 'true' }),
         h('span', { className: 'clipchat-strip__readout' }, stripReadout),
         h('button', {
@@ -4965,18 +5425,30 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
         role: 'tooltip',
       },
         h('div', { className: 'clipchat-strip__head' }, translate('detailHead')),
-        // Rows the base context already carries, then the extra rows only
-        // detailed mode adds. The split is what the switch is actually buying.
-        h('div', { className: 'clipchat-strip__group' },
-          stripRows.rows.filter((row) => row.isNew !== true).map((row) => stripRowOf(row))),
-        stripRows.rows.some((row) => row.isNew === true)
-          ? h('div', { className: 'clipchat-strip__group is-added' },
-            h('div', { className: 'clipchat-strip__grouptag' }, translate('detailAdded')),
-            stripRows.rows.filter((row) => row.isNew === true).map((row) => stripRowOf(row)))
-          : null,
+        h('div', { className: 'clipchat-strip__lead' }, translate('detailLead')),
+        h('div', { className: 'clipchat-strip__section' },
+          h('div', { className: 'clipchat-strip__section-head' },
+            h('span', { className: 'clipchat-strip__section-title' }, translate('detailBase')),
+            h('span', { className: 'clipchat-strip__section-tag' }, translate('detailBaseTag'))),
+          stripRows.rows.map((row) => stripRowOf(row))),
+        h('div', { className: 'clipchat-strip__section' },
+          h('div', { className: 'clipchat-strip__section-head' },
+            h('span', { className: 'clipchat-strip__section-title' }, translate('detailHistory')),
+            h('span', {
+              className: `clipchat-strip__mode${contextHistory.mode === 'detail' ? ' is-on' : ''}`,
+            }, historyMode)),
+          h('div', { className: 'clipchat-strip__history-main' },
+            h('span', { className: 'clipchat-strip__history-range' }, historyRange),
+            historyCount === null
+              ? null
+              : h('span', { className: 'clipchat-strip__history-count' }, historyCount)),
+          h('div', { className: 'clipchat-strip__history-meta' }, historyMeta.join(' · ')),
+          h('div', {
+            className: `clipchat-strip__history-note${contextHistory.mode === 'detail' && detailUsable ? ' is-on' : ''}`,
+          }, historyNote)),
         h('div', { className: 'clipchat-strip__foot', title: stripNote },
           fillTemplate(translate('detailTotal'), {
-            chars: `${stripRows.chars.toLocaleString()} 字`,
+            chars: fillTemplate(translate('charsValue'), { chars: stripRows.chars.toLocaleString() }),
             tokens: `≈${(stripRows.tokens / 1000).toFixed(1)}k tok`,
           })))
 
@@ -4994,6 +5466,18 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
         }
       }
 
+      const activityView = (text) => h('span', {
+        className: 'clipchat-card__activity',
+        role: 'status',
+        'aria-live': 'polite',
+        'aria-atomic': 'true',
+      },
+        h('span', { className: 'clipchat-card__activity-text' }, text),
+        h('span', { className: 'clipchat-card__activity-dots', 'aria-hidden': 'true' },
+          h('span', { className: 'clipchat-card__activity-dot' }),
+          h('span', { className: 'clipchat-card__activity-dot' }),
+          h('span', { className: 'clipchat-card__activity-dot' })))
+
       const turnView = (turn, index) => h('div', {
         key: `${index}:${turn.question.slice(0, 12)}`,
         className: 'clipchat-card__turn',
@@ -5008,8 +5492,10 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
         h('div', { className: 'clipchat-card__a' },
           turn.answer.length > 0
             ? answerView(turn.answer)
-            : turn.streaming ? translate('thinking') : '',
-          turn.streaming ? h('span', { className: 'clipchat-card__cursor' }, '▍') : null),
+            : turn.streaming ? activityView(turn.status.length > 0 ? turn.status : translate('thinking')) : '',
+          turn.streaming && turn.answer.length > 0
+            ? h('span', { className: 'clipchat-card__cursor', 'aria-hidden': 'true' }, '▍')
+            : null),
         turn.error.length > 0
           ? h('div', { className: 'clipchat-card__error', role: 'alert' }, turn.error)
           : null,
@@ -5400,7 +5886,7 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
             key: preset.id,
             type: 'button',
             className: 'clipchat-card__preset',
-            disabled: presetDisabled(streaming, selection),
+            disabled: presetDisabled(streaming || recovering, selection),
             onMouseDown: (event) => event.preventDefault(),
             onClick: () => void send(preset.question),
           }, preset.label))),
@@ -5505,6 +5991,8 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
                     title: translate('inputHint'),
                     onChange: (event) => setDraft(event.target.value),
                     onKeyDown,
+                    onCompositionStart,
+                    onCompositionEnd,
                     onPaste,
                   }))),
               h('button', {
@@ -5512,7 +6000,7 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
                 className: 'clipchat-card__send',
                 'aria-label': streaming ? translate('stop') : translate('send'),
                 title: streaming ? translate('stop') : translate('send'),
-                disabled: streaming ? false : (draft.trim().length === 0 && files.length === 0 && snippets.length === 0),
+                disabled: recovering || (!streaming && draft.trim().length === 0 && files.length === 0 && snippets.length === 0),
                 onMouseDown: (event) => event.preventDefault(),
                 onClick: streaming ? () => controllerRef.current?.abort() : () => void send(),
               }, streaming ? '■' : '↑')),
@@ -5527,6 +6015,7 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
                 textareaRef.current?.focus?.()
               },
             })),
+            h('div', { className: 'clipchat-card__composerhint' }, translate('composerKeys')),
           detailStrip,
           detailPopup),
 
@@ -5563,45 +6052,58 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
                 }, choice.key === FOLLOW_MODEL ? translate('followModel') : choice.name)))
               : null),
           h('span', { className: 'clipchat-card__tokens' },
-            streaming ? translate('generating') : tokenLine ?? translate('noTokens')),
+            streaming || recovering ? translate('generating') : tokenLine ?? translate('noTokens')),
           h('span', { className: 'clipchat-card__spacer' }),
           anchor === null || anchor === undefined ? null : h('button', {
             type: 'button',
-            className: 'clipchat-actions__btn',
+            className: 'clipchat-actions__btn clipchat-actions__btn--highlight',
             'aria-pressed': highlighted,
+            title: highlighted ? translate('unhighlightHint') : translate('highlightHint'),
+            'aria-label': highlighted ? translate('unhighlightHint') : translate('highlightHint'),
             onMouseDown: (event) => event.preventDefault(),
             onClick: () => {
               if (highlighted) {
+                // One click forgets the whole passage: no underline, no records,
+                // no visible thread and no in-flight answer can recreate them.
+                discardedRef.current = true
+                requestIdRef.current += 1
+                controllerRef.current?.abort()
+                controllerRef.current = null
+                finishDraft()
                 const id = highlightIdFor(nodeKey, selection, anchor)
-                // Removing the highlight also removes the answers kept for this
-                // passage: an unmarked passage should not keep a record behind.
                 const dropped = recordIdsOfHighlight(recordList(), id, selection)
                 for (const recordId of dropped) removeRecord(recordId, sessionId)
-                if (dropped.length > 0) {
-                  setSavedRecordId((current) => (current !== null && dropped.includes(current) ? null : current))
-                  bumpRecords((value) => value + 1)
+                if (dropped.length > 0) bumpRecords((value) => value + 1)
+                setStreaming(false)
+                setRecovering(false)
+                setRestoredThread(null)
+                setDraft('')
+                setAsked(null)
+                setAskedFiles([])
+                setAskedSnippets([])
+                setAnswer('')
+                setError('')
+                setToolStatus('')
+                setHistory([])
+                historyRef.current = []
+                setAnswered(null)
+                setLiveTokens(null)
+                setTokens(null)
+                setLoadedRecord(null)
+                setRecordsOpen(false)
+                setOpenRecordId(null)
+                setInsertState('idle')
+                if (id !== null) {
+                  removeHighlight(id)
+                  void persistHighlight('remove', { id }, sessionId)
                 }
-                if (id === null) {
-                  setHighlighted(false)
-                  return
-                }
-                removeHighlight(id)
                 setHighlighted(false)
-                void persistHighlight('remove', { id }, sessionId)
                 return
               }
+              discardedRef.current = false
               if (addHighlight(anchor, model) !== null) setHighlighted(true)
             },
           }, highlighted ? translate('unhighlight') : translate('highlight')),
-          h('button', {
-            type: 'button',
-            className: 'clipchat-actions__btn',
-            'aria-pressed': savedRecordId !== null,
-            title: savedRecordId === null ? undefined : translate('unrecordHint'),
-            disabled: streaming || (answered === null && savedRecordId === null),
-            onMouseDown: (event) => event.preventDefault(),
-            onClick: toggleRecord,
-          }, recordToggleLabel(savedRecordId, translate)),
           h('button', {
             type: 'button',
             className: 'clipchat-actions__btn',
@@ -5611,8 +6113,10 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
           }, insertState === 'inserted' ? translate('inserted') : translate('backToMain')),
           h('button', {
             type: 'button',
-            className: 'clipchat-actions__btn',
+            className: 'clipchat-actions__btn clipchat-actions__btn--records',
             'aria-expanded': recordsOpen,
+            'aria-label': `${translate('records')}: ${recordEntries.length}`,
+            title: translate('recordsHint'),
             onMouseDown: (event) => event.preventDefault(),
             onClick: () => setRecordsOpen((open) => !open),
           }, `${translate('records')} ${recordEntries.length}`)),
@@ -5776,10 +6280,16 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
         turnOf,
         presetDisabled,
         fillTemplate,
+        threadDraftKeyOf,
+        readThreadDraft,
+        writeThreadDraft,
+        clearThreadDraft,
+        storedCapabilityOn,
+        storeCapabilityOn,
         contextRowsOf,
         askHighlightId,
-        recordToggleLabel,
         recordIdsOfHighlight,
+        recordForHighlight,
         searchKeyOf,
         dateTextOf,
         ClipNotice,
@@ -5822,7 +6332,6 @@ box-shadow:0 0 0 .5px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.06),0 12px 28px -8px
         scheduleSessionCheck,
         buildRecord,
         recordWithTurn,
-        recordWithoutLastTurn,
         normalizeTurn,
         recordCount,
         recordList,

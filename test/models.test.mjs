@@ -5,6 +5,7 @@ import {
   isModelAvailable,
   listModelChoices,
   normalizeModelList,
+  selectFastFallback,
 } from '../lib/models.js'
 
 /** Fake context exposing services by name, the way cordis does. */
@@ -44,6 +45,35 @@ test('uses a provider fallback and dedupes by provider and model', () => {
   ], 'p'), [
     { provider: 'p', model: 'm1', name: 'M1' },
   ])
+})
+
+test('a free group picks a DeepSeek Flash companion route', () => {
+  assert.deepEqual(selectFastFallback([
+    { provider: 'magpie', model: 'group/group', name: 'Free group' },
+    { provider: 'deepseek-official', model: 'deepseek-v4-pro', name: 'DeepSeek Pro' },
+    { provider: 'deepseek-official', model: 'deepseek-flash', name: 'DeepSeek Flash' },
+    { provider: 'deepseek-account', model: 'deepseek-flash', name: 'DeepSeek Flash' },
+    { provider: 'magpie', model: 'auto/hy4flash-free', name: 'HY4 Flash' },
+  ], { provider: 'magpie', model: 'group/group' }), {
+    provider: 'deepseek-account',
+    model: 'deepseek-flash',
+  })
+  assert.deepEqual(selectFastFallback([
+    { provider: 'magpie', model: 'group/group', name: 'Free group' },
+    { provider: 'magpie', model: 'vendor/plain', name: 'Plain' },
+    { provider: 'magpie', model: 'vendor/flash', name: 'Flash' },
+    { provider: 'magpie', model: 'vendor/other', name: 'Flash named' },
+    { provider: 'magpie', model: 'vendor/free', name: 'Free' },
+  ], { provider: 'magpie', model: 'group/group' }), {
+    provider: 'magpie',
+    model: 'vendor/flash',
+  })
+  assert.equal(selectFastFallback([
+    { provider: 'magpie', model: 'group/group', name: 'Free group' },
+  ], { provider: 'magpie', model: 'group/group' }), null)
+  assert.equal(selectFastFallback([
+    { provider: 'deepseek-account', model: 'deepseek-flash', name: 'DeepSeek Flash' },
+  ], { provider: 'magpie', model: 'group/deepseek' }), null)
 })
 
 test('lists every provider model and resolves the session route as current', async () => {

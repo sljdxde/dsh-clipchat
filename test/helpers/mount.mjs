@@ -36,15 +36,15 @@ function reactDom() {
  * @param {object} [options] - mount options.
  * @param {object} [options.component] - component to mount; defaults to the card.
  * @param {string} [options.html] - body markup the component measures against.
+ * @param {object} [options.plugin] - reuse one loaded bundle instance across mounts.
  * @returns {Promise<{ container: HTMLElement, plugin: object, unmount: () => Promise<void>, rerender: (props: object) => Promise<void> }>} the mounted tree.
  */
 export async function mountComponent(build, options = {}) {
   assert.ok(globalThis.document, 'installDom() must run before mountComponent()')
   const { createRoot } = await reactDom()
   const { createElement, act } = REACT
-  const { definition } = await loadBundle()
   // The bundle asks the loader for `react`; hand it the real one so hooks work.
-  const plugin = definition.factory((name) => {
+  const plugin = options.plugin ?? (await loadBundle()).definition.factory((name) => {
     if (name === 'react') return require_react()
     throw new Error(`unexpected module: ${name}`)
   })

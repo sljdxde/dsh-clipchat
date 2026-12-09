@@ -1,20 +1,20 @@
 /**
  * dsh-clipchat host half.
  *
- * Eight routes, all behind the host's own request fence:
+ * Routes behind the host's request fence:
  *   GET  /dsh-clipchat/status    → { ok, guard, model } for development self-checks
  *   GET  /dsh-clipchat/models    → { models, current } for the per-highlight picker
  *   POST /dsh-clipchat/ask       → SSE answer for one in-card question
+ *   GET  /dsh-clipchat/answer    → status and text for a recoverable answer round
  *   GET  /dsh-clipchat/session   → { highlights, records } of one conversation
  *   GET  /dsh-clipchat/context   → { digest, stats } of one conversation for detailed mode
  *   GET  /dsh-clipchat/search    → { items, total, truncated } across every session
  *   POST /dsh-clipchat/highlight → { highlights } after an add or remove
  *   POST /dsh-clipchat/record    → { records } after an add or remove
  *
- * The ask route only calls `llm.stream`: it never writes a session, never
- * creates a hidden one and never declares tools. The client closing the SSE
- * response aborts the upstream call. Highlight and record state lives in the
- * clipchat store, never in the host session.
+ * The ask can prefetch web results before calling `llm.stream`. Recoverable
+ * rounds continue on disconnect. Answers, highlights and records live in
+ * the clipchat store alongside the host session data.
  *
  * @module dsh-clipchat
  */
@@ -24,15 +24,18 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { ATTACH_LIMITS, AttachmentInputError, normalizeRequestAttachments, resolveAttachmentBlocks } from './lib/attachments.js'
+import { createAnswers } from './lib/answers.js'
+import { prefetchWebResults } from './lib/capabilities.js'
 import { buildContext, ContextError, LIMITS } from './lib/context.js'
 import { buildDigest, DIGEST_LIMITS, digestStats, renderDigest } from './lib/digest.js'
 import {
   RequestBodyError, openSse, readJsonBody, sameOriginRejection, sendJson, writeFrame,
 } from './lib/http.js'
 import { normalizeModelRoute, resolveModel } from './lib/model.js'
-import { isModelAvailable, listModelChoices } from './lib/models.js'
+import { isModelAvailable, listModelChoices, selectFastFallback } from './lib/models.js'
 import { createStore, isValidHighlight, isValidRecord, isValidSessionId } from './lib/store.js'
 import { SEARCH_LIMITS, searchLimitOf, searchRecords } from './lib/search.js'
+import { createDsmlFilter, STREAM_IDLE_TIMEOUT_MS, StreamIdleTimeoutError, withIdleTimeout } from './lib/stream.js'
 
 const PREFIX = '/dsh-clipchat'
 const STATUS_PATH = `${PREFIX}/status`
@@ -43,6 +46,7 @@ const RECORD_PATH = `${PREFIX}/record`
 const MODELS_PATH = `${PREFIX}/models`
 const SEARCH_PATH = `${PREFIX}/search`
 const CONTEXT_PATH = `${PREFIX}/context`
+const ANSWER_PATH = `${PREFIX}/answer`
 /** How long the context route waits for a cold session log before degrading. */
 const CONTEXT_READ_TIMEOUT_MS = 1200
 /**
@@ -75,7 +79,7 @@ const MAX_CONCURRENT_ASKS = 4
 /**
  * Load the host LLM message helpers. A linked local bundle resolves outside
  * the profile's node_modules chain, so fall back to the running installation.
- * @returns {Promise<{ createAssistantMessage: Function }>} the helpers.
+ * @returns {Promise<{ createAssistantMessage: Function, createToolResultMessage?: Function }>} the helpers.
  */
 async function loadLlmHelpers() {
   try {
@@ -187,12 +191,25 @@ async function liveSessionIdsOf(ctx) {
 /**
  * Install both routes against a live `webServer`.
  * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
- * @param {{ storeRoot?: string }} [options] - test seams; the host passes none.
+ * @param {{ storeRoot?: string, progressIntervalMs?: number }} [options] - test seams; the host passes none.
  */
 export function apply(ctx, options = {}) {
   const store = options.storeRoot === undefined
     ? createStore()
     : createStore({ root: options.storeRoot })
+  const answers = createAnswers(
+    options.answersRoot !== undefined ? { root: options.answersRoot }
+      : options.storeRoot !== undefined ? { root: join(options.storeRoot, 'answers') }
+        : {},
+  )
+  const streamIdleTimeoutMs = Number.isFinite(options.streamIdleTimeoutMs) && options.streamIdleTimeoutMs > 0
+    ? options.streamIdleTimeoutMs
+    : STREAM_IDLE_TIMEOUT_MS
+  const progressIntervalMs = Number.isFinite(options.progressIntervalMs) && options.progressIntervalMs > 0
+    ? options.progressIntervalMs
+    : 1000
+  /** Recent web results, so a repeated question does not pay the search twice. */
+  const webSearchCache = new Map()
 
   /** In-flight ask count; the ask route's concurrency limit reads and holds it. */
   let activeAsks = 0
@@ -308,6 +325,13 @@ export function apply(ctx, options = {}) {
       sendJson(res, 503, { error: 'no-model' })
       return
     }
+    const requestedModel = model
+    const explicitModel = body?.model !== undefined && body?.model !== null
+
+    // The card's one capability switch turns on server-side web retrieval.
+    // Model-side tool calling is deliberately not used: routing groups can
+    // stall for minutes before a tool-bearing request emits its first token.
+    const wantsCapabilities = body?.capabilities === true
 
     let helpers
     try {
@@ -350,7 +374,6 @@ export function apply(ctx, options = {}) {
     const questionText = questionWithNotes.length > 0
       ? questionWithNotes
       : (attachmentItems.length > 0 ? '请看附件后回答。' : '')
-
     let built
     try {
       built = buildContext({
@@ -367,6 +390,7 @@ export function apply(ctx, options = {}) {
         question: questionText,
         attachmentBlocks,
         model,
+        capabilities: wantsCapabilities,
         createAssistantMessage: helpers.createAssistantMessage,
       })
     } catch (error) {
@@ -376,6 +400,37 @@ export function apply(ctx, options = {}) {
       }
       throw error
     }
+
+    // A highlight id is what lets a disconnected ask keep writing its answer
+    // somewhere the reopened card can find it. The context is valid by now, so
+    // a refused request never leaves a half-open answer slot behind.
+    // A web ask that inherited the shared free group gets a fast companion
+    // route. The search still uses the original route hint, which keeps the
+    // direct Search API (about one second) instead of the slower Messages
+    // search provider selected for DeepSeek routes.
+    if (wantsCapabilities && !explicitModel && requestedModel.model === 'group/group') {
+      const catalog = await listModelChoices(ctx, {
+        sessionId: typeof body?.sessionId === 'string' ? body.sessionId : undefined,
+      })
+      const fallback = selectFastFallback(catalog.models, requestedModel)
+      if (fallback !== null) model = fallback
+    }
+    const highlightId = typeof body?.highlightId === 'string'
+      && body.highlightId.length > 0 && body.highlightId.length <= 128
+      ? body.highlightId
+      : null
+    const answerKey = highlightId !== null
+      && typeof body?.sessionId === 'string' && isValidSessionId(body.sessionId)
+      ? answers.begin({
+        sessionId: body.sessionId,
+        highlightId,
+        selection: typeof body?.selection === 'string' ? body.selection.slice(0, 200) : '',
+        question: typedQuestion || '请看附件后回答。',
+        startedAt: Number.isSafeInteger(body.startedAt) && body.startedAt > 0 ? body.startedAt : undefined,
+        provider: model.provider,
+        model: model.model,
+      })
+      : null
 
     // Retention is extended only now, once the request is known to reach the
     // model: a refused body, attachment or context never rewrites a state file.
@@ -387,46 +442,115 @@ export function apply(ctx, options = {}) {
       }
     }
 
-    // Client disconnect (panel closed, new question, unmount) cancels the call.
+    // Client disconnect (panel closed, new question, page reload) stops SSE
+    // delivery; an ask with a saved answer slot keeps running in the background.
     const controller = new AbortController()
-    let closed = false
+    let closed = res.destroyed === true
     const onClose = () => {
       closed = true
-      controller.abort()
+      // With a persisted answer slot the ask finishes in the background; only
+      // asks that cannot be recovered are cancelled with the connection.
+      if (answerKey === null) controller.abort()
     }
+    if (closed && answerKey === null) return
     res.on('close', onClose)
-    if (res.destroyed === true) {
-      res.off('close', onClose)
-      return
-    }
 
-    openSse(res)
-    writeFrame(res, { type: 'meta', provider: model.provider, model: model.model }, () => closed)
+    if (!closed) openSse(res)
+    writeFrame(res, {
+      type: 'meta',
+      provider: model.provider,
+      model: model.model,
+      ...(model.provider === requestedModel.provider && model.model === requestedModel.model
+        ? {}
+        : { fallback: true, fromProvider: requestedModel.provider, fromModel: requestedModel.model }),
+    }, () => closed)
+
+    let progressTimer = null
+    const stopProgress = () => {
+      if (progressTimer === null) return
+      clearInterval(progressTimer)
+      progressTimer = null
+    }
+    const startProgress = (phase) => {
+      stopProgress()
+      const phaseStartedAt = performance.now()
+      progressTimer = setInterval(() => {
+        writeFrame(res, {
+          type: 'progress',
+          phase,
+          elapsedMs: Math.max(0, Math.round(performance.now() - phaseStartedAt)),
+        }, () => closed)
+      }, progressIntervalMs)
+      progressTimer.unref?.()
+    }
 
     const startedAt = performance.now()
     let firstTokenMs = null
-    let answeredChars = 0
     let settled = false
+    const messages = [...built.messages]
+    const markupFilter = createDsmlFilter()
+    let answeredVisible = false
+    const writeAnswerText = (text) => {
+      if (typeof text !== 'string' || text.length === 0) return
+      if (text.trim().length > 0) answeredVisible = true
+      if (answerKey !== null) answers.append(answerKey, text)
+      writeFrame(res, { type: 'delta', text }, () => closed)
+    }
+
     try {
+      // Web retrieval is a server-side step: search first, then answer with the
+      // results as ordinary context. Declaring model tools is what made routing
+      // groups stall before the first token, so it is not used here.
+      if (wantsCapabilities) {
+        writeFrame(res, { type: 'tool', phase: 'start', names: ['web_search'] }, () => closed)
+        startProgress('search')
+        const prefetched = await prefetchWebResults(ctx, requestedModel.provider, questionText, controller.signal, {
+          cache: webSearchCache,
+        })
+        stopProgress()
+        writeFrame(res, { type: 'tool', phase: 'done' }, () => closed)
+        if (controller.signal.aborted) return
+        if (prefetched !== null) {
+          messages.splice(messages.length - 1, 0, {
+            role: 'user',
+            content: [{ type: 'text', text: `<web_results>\n${prefetched}\n</web_results>` }],
+          })
+        }
+      }
+
       // No `maxTokens`: a fixed output budget is shared with a reasoning model's
       // thinking, so it can be spent entirely on reasoning and leave the answer
       // empty, and it cuts long answers mid-sentence. The provider's own
       // per-model budget is the only number that fits the model it belongs to;
       // the system prompt, not a token cap, is what keeps answers short.
+      let lastUsage = null
+      startProgress('answer')
       const stream = llm.stream({
         provider: model.provider,
         model: model.model,
         ...model.reasoningEffort === undefined ? {} : { reasoningEffort: model.reasoningEffort },
         system: built.system,
-        messages: built.messages,
+        messages,
         signal: controller.signal,
       })
-      for await (const chunk of stream) {
+      for await (const chunk of withIdleTimeout(stream, {
+        idleMs: streamIdleTimeoutMs,
+        onTimeout: () => controller.abort(new Error('模型响应超时')),
+      })) {
         if (chunk?.type === 'text-delta') {
-          if (typeof chunk.text === 'string') answeredChars += chunk.text.length
-          if (firstTokenMs === null) firstTokenMs = Math.max(0, Math.round(performance.now() - startedAt))
-          writeFrame(res, { type: 'delta', text: chunk.text }, () => closed)
+          stopProgress()
+          if (typeof chunk.text === 'string') {
+            const visible = markupFilter.push(chunk.text)
+            if (visible.length > 0) {
+              writeAnswerText(visible)
+              if (firstTokenMs === null) firstTokenMs = Math.max(0, Math.round(performance.now() - startedAt))
+            }
+          }
+        } else if (chunk?.type === 'reasoning-delta') {
+          // Reasoning is a stream chunk, not a stream failure: dropping it
+          // keeps the SSE contract text-only for the card renderer.
         } else if (chunk?.type === 'usage') {
+          lastUsage = chunk.usage ?? lastUsage
           writeFrame(res, {
             type: 'usage',
             usage: chunk.usage,
@@ -434,29 +558,45 @@ export function apply(ctx, options = {}) {
             outputTokens: chunk.usage?.outputTokens,
           }, () => closed)
         } else if (chunk?.type === 'finish') {
+          stopProgress()
+          writeAnswerText(markupFilter.flush())
           settled = true
           const reason = chunk.reason ?? { kind: 'stop' }
           if (reason.kind === 'error' || reason.kind === 'aborted') {
+            if (answerKey !== null) answers.fail(answerKey, reason.failure?.message ?? reason.kind)
             writeFrame(res, {
               type: 'error',
               code: reason.failure?.code,
               message: reason.failure?.message ?? reason.kind,
             }, () => closed)
-          } else if (answeredChars === 0) {
+          } else if (!answeredVisible) {
+            const onlyTools = markupFilter.sawMarkup
+            if (answerKey !== null) answers.fail(answerKey, onlyTools ? '模型只返回了工具调用' : '模型没有返回正文')
             // A normal finish with no text is not a network failure: the model
             // spent its output budget on reasoning, or returned nothing at all.
             // Saying so is what lets the user retry or switch models knowingly.
             writeFrame(res, {
               type: 'error',
-              code: 'empty-answer',
-              message: '模型这次没有返回正文，请重试或换一个模型',
+              code: onlyTools ? 'tool-only' : 'empty-answer',
+              message: onlyTools
+                ? '模型只返回了工具调用，没有生成回答，请重试'
+                : '模型这次没有返回正文，请重试或换一个模型',
             }, () => closed)
           } else {
+            if (answerKey !== null) {
+              answers.finish(answerKey, {
+                usage: lastUsage ?? undefined,
+                provider: model.provider,
+                model: model.model,
+              })
+            }
             writeFrame(res, { type: 'done', reason: reason.kind, firstTokenMs }, () => closed)
           }
         }
       }
+      writeAnswerText(markupFilter.flush())
       if (!settled && !controller.signal.aborted) {
+        if (answerKey !== null) answers.fail(answerKey, '上游流意外结束')
         writeFrame(res, {
           type: 'error',
           code: 'STREAM_CLOSED',
@@ -464,11 +604,22 @@ export function apply(ctx, options = {}) {
         }, () => closed)
       }
     } catch (error) {
-      writeFrame(res, {
-        type: 'error',
-        message: String(error?.message ?? error),
-      }, () => closed)
+      stopProgress()
+      if (answerKey !== null) answers.fail(answerKey, String(error?.message ?? error))
+      if (error instanceof StreamIdleTimeoutError) {
+        writeFrame(res, {
+          type: 'error',
+          code: 'timeout',
+          message: '模型响应超时，请重试',
+        }, () => closed)
+      } else {
+        writeFrame(res, {
+          type: 'error',
+          message: String(error?.message ?? error),
+        }, () => closed)
+      }
     } finally {
+      stopProgress()
       res.off('close', onClose)
       if (res.destroyed !== true && res.writableEnded !== true) res.end()
     }
@@ -640,6 +791,48 @@ export function apply(ctx, options = {}) {
     })
   })
 
+  /**
+   * `GET /dsh-clipchat/answer`: the status and text of one answer round.
+   *
+   * The ask route keeps generating after a client disconnect, so a reopened
+   * card can read the finished answer here instead of losing the turn.
+   */
+  const handleAnswer = readRoute('answer-unavailable', async (req, res) => {
+    const url = new URL(typeof req.url === 'string' ? req.url : '/', 'http://localhost')
+    const sessionId = url.searchParams.get('sessionId')
+    const highlightId = url.searchParams.get('highlightId')
+    if (typeof sessionId !== 'string' || !isValidSessionId(sessionId)) {
+      sendJson(res, 400, { error: 'invalid-session-id' })
+      return
+    }
+    if (typeof highlightId !== 'string' || highlightId.length === 0 || highlightId.length > 128) {
+      sendJson(res, 400, { error: 'invalid-highlight-id' })
+      return
+    }
+    const rawStartedAt = url.searchParams.get('startedAt')
+    const startedAt = Number(rawStartedAt)
+    if (rawStartedAt !== null && (!Number.isSafeInteger(startedAt) || startedAt <= 0)) {
+      sendJson(res, 400, { error: 'invalid-answer-start' })
+      return
+    }
+    const entry = await answers.read(sessionId, highlightId, rawStartedAt === null ? undefined : startedAt)
+    if (entry === null) {
+      sendJson(res, 200, { available: false })
+      return
+    }
+    sendJson(res, 200, {
+      available: true,
+      status: entry.status,
+      question: entry.question,
+      answer: entry.answer,
+      error: entry.error ?? null,
+      usage: entry.usage ?? null,
+      provider: entry.provider ?? null,
+      model: entry.model ?? null,
+      updatedAt: entry.updatedAt,
+    })
+  })
+
   /** `GET /dsh-clipchat/session`: persisted highlights and records of one conversation. */
   const handleSession = readRoute('store-unavailable', async (req, res) => {
     const sessionId = sessionIdOf(req)
@@ -754,6 +947,10 @@ export function apply(ctx, options = {}) {
     scope.effect(
       () => scope.webServer.register({ kind: 'exact', path: SEARCH_PATH, handler: handleSearch }),
       'dsh-clipchat: search route',
+    )
+    scope.effect(
+      () => scope.webServer.register({ kind: 'exact', path: ANSWER_PATH, handler: handleAnswer }),
+      'dsh-clipchat: answer route',
     )
     scope.effect(
       () => scope.webServer.register({ kind: 'exact', path: HIGHLIGHT_PATH, handler: handleHighlight }),

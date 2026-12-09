@@ -10,6 +10,7 @@ import { makeRecord } from './helpers/records.mjs'
 
 const STATUS_PATH = '/dsh-clipchat/status'
 const ASK_PATH = '/dsh-clipchat/ask'
+const ANSWER_PATH = '/dsh-clipchat/answer'
 
 
 /** Parse the SSE frames a response collected. */
@@ -22,7 +23,7 @@ function framesOf(res) {
 }
 
 /** Fake plugin context exposing services by name and a captured webServer. */
-function makeContext({ connection, sessions, defaultSelection, llm, workspaceRegistry, sessionQuery, attachments } = {}) {
+function makeContext({ connection, sessions, defaultSelection, llm, workspaceRegistry, sessionQuery, attachments, tools, web } = {}) {
   const routes = new Map()
   const disposers = []
   const services = {
@@ -32,6 +33,8 @@ function makeContext({ connection, sessions, defaultSelection, llm, workspaceReg
     workspaceRegistry,
     sessionQuery,
     attachments,
+    tools,
+    web,
     agentDefaultModel: defaultSelection === undefined
       ? undefined
       : { currentSelection: () => defaultSelection },
@@ -71,14 +74,21 @@ function sessionWith(config, adapterDefaults) {
   return Object.freeze({ requestHeader: () => ({ config, adapterDefaults }) })
 }
 
-/** A scripted `llm.stream`; `options.signal` is honoured between chunks. */
+/**
+ * A scripted `llm.stream`; `options.signal` is honoured between chunks.
+ *
+ * A flat chunk list serves every call. An array of chunk lists serves one
+ * script per call, which is what a tool round needs.
+ */
 function scriptedLlm(script, calls = []) {
+  const rounds = Array.isArray(script) && Array.isArray(script[0]) ? script : [script]
   return {
     calls,
     stream(options) {
       calls.push(options)
+      const chunks = rounds[Math.min(calls.length - 1, rounds.length - 1)]
       return (async function* generate() {
-        for (const chunk of script) {
+        for (const chunk of chunks) {
           if (options.signal?.aborted) {
             yield { type: 'finish', reason: { kind: 'aborted' } }
             return
@@ -92,7 +102,7 @@ function scriptedLlm(script, calls = []) {
 }
 
 /** Write a throwaway `@deepseek-ai/dsh-llm` install the host half can resolve. */
-async function fixtureInstall() {
+async function fixtureInstall({ toolResult = true } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'clipchat-llm-'))
   const packageDir = join(root, 'node_modules', '@deepseek-ai', 'dsh-llm')
   await mkdir(packageDir, { recursive: true })
@@ -104,11 +114,19 @@ async function fixtureInstall() {
     main: './index.js',
     exports: { '.': './index.js' },
   }))
-  await writeFile(join(packageDir, 'index.js'), [
+  const helpers = [
     'export function createAssistantMessage(input) {',
     "  return { role: 'assistant', content: input.content, source: { kind: 'model', ...input.source }, id: 'fixture-assistant' }",
     '}',
-  ].join('\n'))
+  ]
+  if (toolResult) {
+    helpers.push(
+      'export function createToolResultMessage(input) {',
+      "  return { role: 'tool', source: { kind: 'tool', callId: input.callId }, toolCallId: input.callId, content: input.content, isError: input.isError, id: 'fixture-tool' }",
+      '}',
+    )
+  }
+  await writeFile(join(packageDir, 'index.js'), helpers.join('\n'))
   return root
 }
 
@@ -234,6 +252,82 @@ test('streams meta, delta, usage and done in order for one ask', async () => {
   assert.equal(res.ended, true)
 })
 
+test('reasoning deltas are dropped without breaking the text stream', async () => {
+  const llm = scriptedLlm([
+    { type: 'reasoning-delta', index: 0, text: 'thinking' },
+    { type: 'text-delta', index: 1, text: 'hi' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const { ctx, routes } = makeContext({
+    connection: { requestRejection: () => undefined },
+    sessions: { get: () => sessionWith({ provider: 'deepseek', model: 'chat' }) },
+    llm,
+  })
+  apply(ctx)
+
+  const res = await call(routes.get(ASK_PATH), makeRequest({ headers: { host: 'h' }, body: baseBody }))
+  const frames = framesOf(res)
+
+  assert.deepEqual(frames.map((frame) => frame.type), ['meta', 'delta', 'done'])
+  assert.equal(frames[1].text, 'hi')
+})
+
+test('DSML tool-call markup is removed from the visible stream and stored answer', async () => {
+  const llm = scriptedLlm([
+    { type: 'text-delta', index: 0, text: 'before <||DSML||calls>\n' },
+    { type: 'text-delta', index: 1, text: '<||DSML||invoke name="web_search">\n' },
+    { type: 'text-delta', index: 2, text: '<||DSML||parameter name="query" string="true">latest model</||DSML||parameter>\n' },
+    { type: 'text-delta', index: 3, text: '</||DSML||invoke>\n</||DSML||calls>\n' },
+    { type: 'text-delta', index: 4, text: 'the visible answer' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const { ctx, routes } = makeContext({
+    connection: { requestRejection: () => undefined },
+    sessions: { get: () => sessionWith({ provider: 'deepseek', model: 'chat' }) },
+    llm,
+  })
+  const answersRoot = await mkdtemp(join(tmpdir(), 'clipchat-dsml-'))
+  apply(ctx, { answersRoot })
+
+  const res = await call(routes.get(ASK_PATH), makeRequest({
+    headers: { host: 'h' },
+    body: { ...baseBody, highlightId: 'h-dsml' },
+  }))
+  const visible = framesOf(res).filter((frame) => frame.type === 'delta').map((frame) => frame.text).join('')
+  assert.match(visible, /before/)
+  assert.match(visible, /the visible answer/)
+  assert.doesNotMatch(visible, /DSML|web_search|latest model/)
+
+  const answer = await call(routes.get(ANSWER_PATH), makeRequest({
+    method: 'GET',
+    url: `${ANSWER_PATH}?sessionId=session-1&highlightId=h-dsml`,
+  }))
+  const payload = JSON.parse(answer.raw)
+  assert.equal(payload.status, 'done')
+  assert.doesNotMatch(payload.answer, /DSML|web_search|latest model/)
+  assert.match(payload.answer, /the visible answer/)
+})
+
+test('a tool-only answer reports a readable tool-only error', async () => {
+  const llm = scriptedLlm([
+    { type: 'text-delta', index: 0, text: '<||DSML||calls>\n<||DSML||invoke name="web_search"></||DSML||invoke>\n</||DSML||calls>' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const { ctx, routes } = makeContext({
+    connection: { requestRejection: () => undefined },
+    sessions: { get: () => sessionWith({ provider: 'deepseek', model: 'chat' }) },
+    llm,
+  })
+  apply(ctx)
+
+  const res = await call(routes.get(ASK_PATH), makeRequest({ headers: { host: 'h' }, body: baseBody }))
+  const frames = framesOf(res)
+  assert.equal(frames.at(-1).type, 'error')
+  assert.equal(frames.at(-1).code, 'tool-only')
+  assert.match(frames.at(-1).message, /工具调用/)
+  assert.doesNotMatch(res.raw, /DSML|web_search/)
+})
+
 test('sends the system prompt and the assembled context without a fixed output budget', async () => {
   const llm = scriptedLlm([{ type: 'finish', reason: { kind: 'stop' } }])
   const { ctx, routes } = makeContext({
@@ -263,6 +357,296 @@ test('sends the system prompt and the assembled context without a fixed output b
   assert.ok(context.indexOf('<selection>') < context.indexOf('<recent>'))
   assert.match(context, /the selected passage/)
   assert.match(context, /earlier question/)
+})
+
+test('capabilities off does no tool or web work and keeps one model call', async () => {
+  let toolReads = 0
+  let readinessChecks = 0
+  const tools = {
+    getAll: () => {
+      toolReads += 1
+      return [{ name: 'lookup', description: 'Look up a fact', parameters: { type: 'object' } }]
+    },
+  }
+  const web = {
+    searchReady: async () => {
+      readinessChecks += 1
+      return true
+    },
+    search: async () => ({ sources: [] }),
+  }
+  const llm = scriptedLlm([{ type: 'text-delta', index: 0, text: 'plain' }, { type: 'finish', reason: { kind: 'stop' } }])
+  const { ctx, routes } = makeContext({
+    connection: { requestRejection: () => undefined },
+    sessions: { get: () => sessionWith({ provider: 'deepseek', model: 'chat' }) },
+    llm,
+    tools,
+    web,
+  })
+  apply(ctx)
+
+  await call(routes.get(ASK_PATH), makeRequest({ headers: { host: 'h' }, body: baseBody }))
+
+  assert.equal(llm.calls.length, 1, 'the default path stays one model call')
+  assert.equal(llm.calls[0].tools, undefined)
+  assert.equal(toolReads, 0, 'the host catalog is never read while the switch is off')
+  assert.equal(readinessChecks, 0, 'web readiness is never checked while the switch is off')
+})
+
+test('a long text answer keeps per-chunk overhead bounded', async () => {
+  const chunks = Array.from({ length: 2000 }, () => ({ type: 'text-delta', index: 0, text: 'x' }))
+  const llm = {
+    calls: [],
+    stream(options) {
+      this.calls.push(options)
+      return (async function* generate() {
+        for (const chunk of chunks) yield chunk
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const { ctx, routes } = makeContext({
+    connection: { requestRejection: () => undefined },
+    sessions: { get: () => sessionWith({ provider: 'deepseek', model: 'chat' }) },
+    llm,
+  })
+  apply(ctx)
+
+  const started = performance.now()
+  const res = await call(routes.get(ASK_PATH), makeRequest({ headers: { host: 'h' }, body: baseBody }))
+  const elapsed = performance.now() - started
+  const frames = framesOf(res)
+
+  assert.equal(frames.at(-1).type, 'done')
+  assert.equal(frames.filter((frame) => frame.type === 'delta').length, 2000)
+  assert.ok(elapsed < 1500, `2000 deltas took ${elapsed.toFixed(1)}ms`)
+})
+
+test('capabilities on searches first and injects results into a plain answer', async () => {
+  const searches = []
+  const web = {
+    search: async (request) => {
+      searches.push(request)
+      return {
+        sources: [{ url: 'https://example.com/latest', title: 'Latest', summary: 'the newest model' }],
+      }
+    },
+  }
+  const llm = scriptedLlm([
+    { type: 'text-delta', index: 0, text: 'searched answer' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const { ctx, routes } = makeContext({
+    connection: { requestRejection: () => undefined },
+    sessions: { get: () => sessionWith({ provider: 'deepseek', model: 'chat' }) },
+    llm,
+    web,
+  })
+  apply(ctx)
+
+  const res = await call(routes.get(ASK_PATH), makeRequest({
+    headers: { host: 'h' },
+    body: { ...baseBody, capabilities: true },
+  }))
+  const frames = framesOf(res)
+
+  assert.deepEqual(frames.map((frame) => frame.type), ['meta', 'tool', 'tool', 'delta', 'done'])
+  assert.deepEqual(frames[1], { type: 'tool', phase: 'start', names: ['web_search'] })
+  assert.equal(frames[2].phase, 'done')
+  assert.equal(llm.calls.length, 1)
+  assert.equal(llm.calls[0].tools, undefined, 'model-side tools are never declared')
+  assert.match(llm.calls[0].system, /联网搜索/)
+  assert.equal(searches.length, 1)
+  assert.equal(searches[0].query, 'what does it mean?')
+  assert.equal(searches[0].llmProvider, 'deepseek')
+  assert.match(JSON.stringify(llm.calls[0].messages), /<web_results>/)
+  assert.match(JSON.stringify(llm.calls[0].messages), /the newest model/)
+})
+
+test('a web ask inherited from the free group uses a fast catalog route', async () => {
+  const searches = []
+  const web = {
+    searchReady: async () => true,
+    search: async (request) => {
+      searches.push(request)
+      return {
+        sources: [{ url: 'https://example.com/latest', title: 'Latest', summary: 'the newest model' }],
+      }
+    },
+  }
+  const llm = catalogLlm({
+    magpie: ['group/group'],
+    'deepseek-account': ['deepseek-flash'],
+    'deepseek-official': ['deepseek-flash'],
+  }, [
+    { type: 'text-delta', index: 0, text: 'fast answer' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const { ctx, routes } = makeContext({
+    connection: { requestRejection: () => undefined },
+    sessions: { get: () => sessionWith({ provider: 'magpie', model: 'group/group' }) },
+    llm,
+    web,
+  })
+  apply(ctx)
+
+  const res = await call(routes.get(ASK_PATH), makeRequest({
+    headers: { host: 'h' },
+    body: { ...baseBody, capabilities: true },
+  }))
+  const frames = framesOf(res)
+
+  assert.deepEqual(frames[0], {
+    type: 'meta',
+    provider: 'deepseek-account',
+    model: 'deepseek-flash',
+    fallback: true,
+    fromProvider: 'magpie',
+    fromModel: 'group/group',
+  })
+  assert.equal(llm.calls.length, 1)
+  assert.equal(llm.calls[0].provider, 'deepseek-account')
+  assert.equal(llm.calls[0].model, 'deepseek-flash')
+  assert.equal(searches.length, 1)
+  assert.equal(searches[0].llmProvider, 'magpie', 'the fast direct Search API is kept')
+  assert.match(JSON.stringify(llm.calls[0].messages), /<web_results>/)
+})
+
+test('an explicit card model and a non-web ask both keep the inherited route', async () => {
+  const llm = catalogLlm({
+    magpie: ['group/group'],
+    'deepseek-account': ['deepseek-flash'],
+  }, [
+    { type: 'text-delta', index: 0, text: 'group answer' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const { ctx, routes } = makeContext({
+    connection: { requestRejection: () => undefined },
+    sessions: { get: () => sessionWith({ provider: 'magpie', model: 'group/group' }) },
+    llm,
+  })
+  apply(ctx)
+
+  const explicit = await call(routes.get(ASK_PATH), makeRequest({
+    headers: { host: 'h' },
+    body: {
+      ...baseBody,
+      capabilities: true,
+      model: { provider: 'magpie', model: 'group/group' },
+    },
+  }))
+  assert.equal(framesOf(explicit)[0].provider, 'magpie')
+
+  await call(routes.get(ASK_PATH), makeRequest({ headers: { host: 'h' }, body: baseBody }))
+  assert.equal(llm.calls.at(-1).provider, 'magpie')
+  assert.equal(llm.calls.at(-1).model, 'group/group')
+})
+
+test('a slow search and a slow first token stream progress frames', async () => {
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  const web = {
+    searchReady: async () => true,
+    search: async () => {
+      await pause(40)
+      return {
+        sources: [{ url: 'https://example.com/latest', title: 'Latest', summary: 'the newest model' }],
+      }
+    },
+  }
+  const llm = {
+    calls: [],
+    stream(options) {
+      this.calls.push(options)
+      return (async function* generate() {
+        await pause(40)
+        yield { type: 'text-delta', index: 0, text: 'slow answer' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const { ctx, routes } = makeContext({
+    connection: { requestRejection: () => undefined },
+    sessions: { get: () => sessionWith({ provider: 'deepseek', model: 'chat' }) },
+    llm,
+    web,
+  })
+  apply(ctx, { progressIntervalMs: 5 })
+
+  const res = await call(routes.get(ASK_PATH), makeRequest({
+    headers: { host: 'h' },
+    body: { ...baseBody, capabilities: true },
+  }))
+  const frames = framesOf(res)
+  const phases = frames.filter((frame) => frame.type === 'progress').map((frame) => frame.phase)
+
+  assert.ok(phases.includes('search'), 'the search phase reports its elapsed time')
+  assert.ok(phases.includes('answer'), 'the first-token wait reports its elapsed time')
+  assert.ok(
+    frames.every((frame) => frame.type !== 'progress'
+      || (Number.isFinite(frame.elapsedMs) && frame.elapsedMs >= 0)),
+    'every progress frame carries a usable elapsed time',
+  )
+  assert.match(frames.at(-1).type, /done/)
+})
+
+test('capabilities on still answers when search is unavailable', async () => {
+  const llm = scriptedLlm([
+    { type: 'text-delta', index: 0, text: 'plain answer' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const { ctx, routes } = makeContext({
+    connection: { requestRejection: () => undefined },
+    sessions: { get: () => sessionWith({ provider: 'deepseek', model: 'chat' }) },
+    llm,
+  })
+  apply(ctx)
+
+  const res = await call(routes.get(ASK_PATH), makeRequest({
+    headers: { host: 'h' },
+    body: { ...baseBody, capabilities: true },
+  }))
+  const frames = framesOf(res)
+
+  assert.deepEqual(frames.map((frame) => frame.type), ['meta', 'tool', 'tool', 'delta', 'done'])
+  assert.equal(llm.calls.length, 1)
+  assert.doesNotMatch(JSON.stringify(llm.calls[0].messages), /<web_results>/)
+})
+
+test('closing the card during the search stops before the model call', async () => {
+  const started = Promise.withResolvers()
+  const web = {
+    search: (request, signal) => {
+      started.resolve()
+      return new Promise((resolve, reject) => {
+        signal?.addEventListener('abort', () => {
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+        })
+      })
+    },
+  }
+  const llm = scriptedLlm([
+    { type: 'text-delta', index: 0, text: 'late answer' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ])
+  const { ctx, routes } = makeContext({
+    connection: { requestRejection: () => undefined },
+    sessions: { get: () => sessionWith({ provider: 'deepseek', model: 'chat' }) },
+    llm,
+    web,
+  })
+  apply(ctx)
+
+  const res = new FakeResponse()
+  const pending = routes.get(ASK_PATH)(makeRequest({
+    headers: { host: 'h' },
+    body: { ...baseBody, capabilities: true },
+  }), res)
+  await started.promise
+  res.emit('close')
+  await pending
+
+  assert.deepEqual(framesOf(res).map((frame) => frame.type), ['meta', 'tool'])
+  assert.equal(llm.calls.length, 0, 'the model is never called after a closed search')
 })
 
 test('a stream that finishes with no text reports an empty answer, not a generic failure', async () => {
@@ -303,6 +687,145 @@ test('a stream that finishes with text is not reported as empty', async () => {
   const frames = framesOf(res)
 
   assert.deepEqual(frames.map((frame) => frame.type), ['meta', 'delta', 'done'])
+})
+
+test('a silent provider is stopped by the card idle timeout', async () => {
+  const llm = {
+    calls: [],
+    stream(options) {
+      this.calls.push(options)
+      return {
+        [Symbol.asyncIterator]: () => ({
+          next: () => new Promise(() => {}),
+        }),
+      }
+    },
+  }
+  const { ctx, routes } = makeContext({
+    connection: { requestRejection: () => undefined },
+    sessions: { get: () => sessionWith({ provider: 'deepseek', model: 'chat' }) },
+    llm,
+  })
+  const answersRoot = await mkdtemp(join(tmpdir(), 'clipchat-timeout-answer-'))
+  apply(ctx, { streamIdleTimeoutMs: 20, answersRoot })
+
+  const res = await call(routes.get(ASK_PATH), makeRequest({
+    headers: { host: 'h' },
+    body: { ...baseBody, highlightId: 'h-timeout' },
+  }))
+  const frames = framesOf(res)
+
+  assert.deepEqual(frames.map((frame) => frame.type), ['meta', 'error'])
+  assert.equal(frames[1].code, 'timeout')
+  assert.match(frames[1].message, /超时/)
+
+  const answer = await call(routes.get(ANSWER_PATH), makeRequest({
+    method: 'GET',
+    url: `${ANSWER_PATH}?sessionId=session-1&highlightId=h-timeout`,
+  }))
+  const payload = JSON.parse(answer.raw)
+  assert.equal(payload.status, 'error')
+  assert.match(payload.error, /没有返回任何内容/)
+})
+
+test('a disconnected ask finishes in the background and is readable by highlight', async () => {
+  const started = Promise.withResolvers()
+  const gate = Promise.withResolvers()
+  const llm = {
+    calls: [],
+    stream(options) {
+      this.calls.push(options)
+      started.resolve()
+      return (async function* generate() {
+        await gate.promise
+        yield { type: 'text-delta', index: 0, text: 'saved answer' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const answersRoot = await mkdtemp(join(tmpdir(), 'clipchat-answers-route-'))
+  const { ctx, routes } = makeContext({
+    connection: { requestRejection: () => undefined },
+    sessions: { get: () => sessionWith({ provider: 'deepseek', model: 'chat' }) },
+    llm,
+  })
+  apply(ctx, { answersRoot })
+
+  const res = new FakeResponse()
+  const pending = routes.get(ASK_PATH)(makeRequest({
+    headers: { host: 'h' },
+    body: { ...baseBody, highlightId: 'h-test' },
+  }), res)
+  await started.promise
+  res.emit('close')
+  gate.resolve()
+  await pending
+
+  const answer = await call(routes.get(ANSWER_PATH), makeRequest({
+    method: 'GET',
+    url: `${ANSWER_PATH}?sessionId=session-1&highlightId=h-test`,
+    headers: { host: 'h' },
+  }))
+  const payload = JSON.parse(answer.raw)
+  assert.equal(payload.available, true)
+  assert.equal(payload.status, 'done')
+  assert.equal(payload.answer, 'saved answer')
+  assert.equal(llm.calls.length, 1, 'the model request was not cancelled by the disconnect')
+})
+
+test('a follow-up disconnected before SSE starts still finishes under its own round', async () => {
+  const calls = []
+  const llm = scriptedLlm([
+    { type: 'text-delta', index: 0, text: 'saved answer' },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ], calls)
+  const storeRoot = await mkdtemp(join(tmpdir(), 'clipchat-disconnect-before-sse-'))
+  const { ctx, routes } = makeContext({
+    connection: { requestRejection: () => undefined },
+    sessions: { get: () => sessionWith({ provider: 'deepseek', model: 'chat' }) },
+    llm,
+  })
+  apply(ctx, { storeRoot })
+  const body = { ...baseBody, highlightId: 'h-test' }
+  await call(routes.get(ASK_PATH), makeRequest({ body: { ...body, startedAt: 100 } }))
+
+  const res = new FakeResponse()
+  res.destroyed = true
+  await routes.get(ASK_PATH)(makeRequest({ body: { ...body, startedAt: 200 } }), res)
+  assert.equal(res.raw, '', 'a destroyed response receives no SSE frames')
+  assert.equal(calls.length, 2)
+
+  for (const startedAt of [100, 200]) {
+    const response = await call(routes.get(ANSWER_PATH), makeRequest({
+      method: 'GET',
+      url: `${ANSWER_PATH}?sessionId=session-1&highlightId=h-test&startedAt=${startedAt}`,
+    }))
+    assert.equal(JSON.parse(response.raw).status, 'done')
+  }
+})
+
+test('the answer route validates its identifiers', async () => {
+  const answersRoot = await mkdtemp(join(tmpdir(), 'clipchat-answers-route-'))
+  const { ctx, routes } = makeContext({ connection: { requestRejection: () => undefined } })
+  apply(ctx, { answersRoot })
+
+  const missingSession = await call(routes.get(ANSWER_PATH), makeRequest({ method: 'GET', url: ANSWER_PATH }))
+  assert.equal(missingSession.status, 400)
+  const badHighlight = await call(routes.get(ANSWER_PATH), makeRequest({
+    method: 'GET',
+    url: `${ANSWER_PATH}?sessionId=session-1`,
+  }))
+  assert.equal(badHighlight.status, 400)
+  const badStart = await call(routes.get(ANSWER_PATH), makeRequest({
+    method: 'GET',
+    url: `${ANSWER_PATH}?sessionId=session-1&highlightId=h-test&startedAt=invalid`,
+  }))
+  assert.equal(badStart.status, 400)
+  const unknown = await call(routes.get(ANSWER_PATH), makeRequest({
+    method: 'GET',
+    url: `${ANSWER_PATH}?sessionId=session-1&highlightId=h-unknown`,
+  }))
+  assert.deepEqual(JSON.parse(unknown.raw), { available: false })
 })
 
 test('assistant history is rebuilt as a model message with the routed source', async () => {

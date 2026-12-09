@@ -12,6 +12,16 @@ import { act } from 'react'
 import { click } from './helpers/dom.mjs'
 import { askFetch, flush, pasteText, pickFiles, withCard } from './helpers/card.mjs'
 
+test('the composer displays the Enter and Shift+Enter hint', async () => {
+  const { fetchImpl } = askFetch()
+  globalThis.fetch = fetchImpl
+  await withCard(async ({ container }) => {
+    const hint = container.querySelector('.clipchat-card__composerhint')
+    assert.ok(hint, 'the shortcut hint is always visible')
+    assert.equal(hint.textContent, 'composerKeys')
+  })
+})
+
 test('a long paste folds into a snippet instead of filling the box', async () => {
   await withCard(async ({ container }) => {
     const event = await pasteText(container, '第一行\n第二行\n第三行\n第四行')

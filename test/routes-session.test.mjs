@@ -35,6 +35,9 @@ async function fixtureInstall() {
     'export function createAssistantMessage(input) {',
     "  return { role: 'assistant', content: input.content, source: { kind: 'model', ...input.source }, id: 'fixture-assistant' }",
     '}',
+    'export function createToolResultMessage(input) {',
+    "  return { role: 'tool', source: { kind: 'tool', callId: input.callId }, toolCallId: input.callId, content: input.content, isError: input.isError, id: 'fixture-tool' }",
+    '}',
   ].join('\n'))
   return root
 }
@@ -859,6 +862,9 @@ test('GET context returns the rendered digest and its stats', async () => {
   assert.equal(body.stats.turns, 1)
   assert.equal(body.stats.tools, 1)
   assert.equal(body.stats.firstTurn, 3)
+  assert.equal(body.stats.lastTurn, 3)
+  assert.deepEqual(body.stats.turnNumbers, [3])
+  assert.equal(body.stats.omittedTurns, 0)
   // The observation lease is released, so preparations are not pinned.
   assert.equal(sessionQuery.observed.includes('disposed'), true)
 })

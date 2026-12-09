@@ -266,7 +266,7 @@ test('a network throw is reported', async () => {
   })
 })
 
-test('a successful answer is recorded automatically, and cancelling drops it', async () => {
+test('a successful answer is recorded automatically', async () => {
   const { fetchImpl } = sseFetch([
     { type: 'meta', provider: 'deepseek', model: 'deepseek-chat' },
     { type: 'delta', text: 'the answer' },
@@ -286,14 +286,6 @@ test('a successful answer is recorded automatically, and cancelling drops it', a
     assert.equal(record.turns[0].question, 'my question')
     assert.equal(record.turns[0].answer, 'the answer')
 
-    const toggle = [...container.querySelectorAll('.clipchat-actions__btn')]
-      .find((button) => button.textContent === 'unrecord')
-    assert.ok(toggle, 'the button offers to cancel')
-    await act(async () => {
-      click(toggle)
-    })
-
-    assert.equal(plugin.__test.recordCount(), 0, 'the only turn was dropped with the record')
   })
 })
 
@@ -387,14 +379,11 @@ test('cancelling one of two turns keeps the earlier answer', async () => {
       await new Promise((resolve) => setTimeout(resolve, 40))
     })
 
-    const toggle = [...container.querySelectorAll('.clipchat-actions__btn')]
-      .find((button) => button.textContent === 'unrecord')
-    await act(async () => {
-      click(toggle)
-    })
-
-    assert.equal(plugin.__test.recordCount(), 1, 'the record survives')
-    assert.deepEqual(plugin.__test.recordList()[0].turns.map((turn) => turn.question), ['first question'])
+    assert.equal(plugin.__test.recordCount(), 1, 'both answers share one record')
+    assert.deepEqual(
+      plugin.__test.recordList()[0].turns.map((turn) => turn.question),
+      ['first question', 'second question'],
+    )
   })
 })
 

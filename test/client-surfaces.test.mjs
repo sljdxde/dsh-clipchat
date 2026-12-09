@@ -144,6 +144,209 @@ function numberedAnswerFetch() {
   }
 }
 
+/** An ask that can emit one delta, then stays open until the card is closed. */
+function pendingAskFetch(delta = null) {
+  return async (url, init) => {
+    const target = String(url)
+    if (target.includes('/models')) return { ok: true, json: async () => ({ models: [] }) }
+    if (target.includes('/dsh-clipchat/ask')) {
+      const encoder = new TextEncoder()
+      const first = delta === null
+        ? null
+        : encoder.encode(`data: ${JSON.stringify({ type: 'delta', text: delta })}\n\n`)
+      let step = 0
+      return {
+        ok: true,
+        body: {
+          getReader: () => ({
+            read: () => new Promise((resolve, reject) => {
+              if (first !== null && step === 0) {
+                step = 1
+                resolve({ value: first, done: false })
+                return
+              }
+              const signal = init?.signal
+              const abort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+              if (signal?.aborted) abort()
+              else signal?.addEventListener('abort', abort, { once: true })
+            }),
+          }),
+        },
+      }
+    }
+    return { ok: false, status: 404, json: async () => ({}) }
+  }
+}
+
+/** An ask that reports a tool round first, then waits for the test to release the answer. */
+function toolThenAnswerFetch() {
+  const gate = Promise.withResolvers()
+  const reads = { count: 0 }
+  return {
+    release: gate.resolve,
+    reads,
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.includes('/models')) return { ok: true, json: async () => ({ models: [] }) }
+      const encoder = new TextEncoder()
+      const toolFrame = encoder.encode([
+        `data: ${JSON.stringify({ type: 'tool', phase: 'start', names: ['web_search'] })}\n\n`,
+        `data: ${JSON.stringify({ type: 'tool', phase: 'done' })}\n\n`,
+      ].join(''))
+      const answer = encoder.encode([
+        `data: ${JSON.stringify({ type: 'delta', text: 'the answer' })}\n\n`,
+        `data: ${JSON.stringify({ type: 'done' })}\n\n`,
+      ].join(''))
+      let step = 0
+      return {
+        ok: true,
+        body: {
+          getReader: () => ({
+            read: async () => {
+              reads.count += 1
+              if (step === 0) {
+                step = 1
+                return { value: toolFrame, done: false }
+              }
+              if (step === 1) {
+                await gate.promise
+                step = 2
+                return { value: answer, done: false }
+              }
+              return { value: undefined, done: true }
+            },
+          }),
+        },
+      }
+    },
+  }
+}
+
+/** An ask that streams search progress, then answer progress, then the text. */
+function progressThenAnswerFetch() {
+  const searchGate = Promise.withResolvers()
+  const answerGate = Promise.withResolvers()
+  const slowGate = Promise.withResolvers()
+  return {
+    releaseSearch: searchGate.resolve,
+    releaseAnswer: answerGate.resolve,
+    releaseSlow: slowGate.resolve,
+    fetch: async (url) => {
+      if (String(url).includes('/models')) return { ok: true, json: async () => ({ models: [] }) }
+      const encode = (frames) => new TextEncoder().encode(
+        frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join(''),
+      )
+      const search = encode([
+        { type: 'tool', phase: 'start', names: ['web_search'] },
+        { type: 'progress', phase: 'search', elapsedMs: 1000 },
+      ])
+      const answer = encode([
+        { type: 'tool', phase: 'done' },
+        { type: 'progress', phase: 'answer', elapsedMs: 15000 },
+      ])
+      const slow = encode([
+        { type: 'progress', phase: 'answer', elapsedMs: 16000 },
+      ])
+      const text = encode([
+        { type: 'delta', text: 'the answer' },
+        { type: 'done' },
+      ])
+      let step = 0
+      return {
+        ok: true,
+        body: {
+          getReader: () => ({
+            read: async () => {
+              if (step === 0) {
+                step = 1
+                return { value: search, done: false }
+              }
+              if (step === 1) {
+                await searchGate.promise
+                step = 2
+                return { value: answer, done: false }
+              }
+              if (step === 2) {
+                await answerGate.promise
+                step = 3
+                return { value: slow, done: false }
+              }
+              if (step === 3) {
+                await slowGate.promise
+                step = 4
+                return { value: text, done: false }
+              }
+              return { value: undefined, done: true }
+            },
+          }),
+        },
+      }
+    },
+  }
+}
+
+/** An ask that streams one delta and then reports an error. */
+function deltaThenErrorFetch() {
+  return async (url) => {
+    const target = String(url)
+    if (target.includes('/models')) return { ok: true, json: async () => ({ models: [] }) }
+    const body = [
+      { type: 'delta', text: 'partial answer' },
+      { type: 'error', code: 'timeout', message: '模型响应超时，请重试' },
+    ].map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join('')
+    const bytes = new TextEncoder().encode(body)
+    let sent = false
+    return {
+      ok: true,
+      body: {
+        getReader: () => ({
+          read: async () => {
+            if (sent) return { value: undefined, done: true }
+            sent = true
+            return { value: bytes, done: false }
+          },
+        }),
+      },
+    }
+  }
+}
+
+/** An ask that only finishes after the test releases it. */
+function delayedAnswerFetch() {
+  const gate = Promise.withResolvers()
+  return {
+    release: gate.resolve,
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.includes('/models')) return { ok: true, json: async () => ({ models: [] }) }
+      if (target.includes('/dsh-clipchat/record')) return { ok: true, json: async () => ({ records: [] }) }
+      if (target.includes('/dsh-clipchat/ask')) {
+        const body = [
+          { type: 'meta', provider: 'deepseek', model: 'deepseek-chat' },
+          { type: 'delta', text: 'background answer' },
+          { type: 'done' },
+        ].map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join('')
+        const bytes = new TextEncoder().encode(body)
+        let sent = false
+        return {
+          ok: true,
+          body: {
+            getReader: () => ({
+              read: async () => {
+                if (sent) return { value: undefined, done: true }
+                sent = true
+                await gate.promise
+                return { value: bytes, done: false }
+              },
+            }),
+          },
+        }
+      }
+      return { ok: true, json: async () => ({}) }
+    },
+  }
+}
+
 /** Type a question into the composer and press Enter. */
 async function askQuestion(container, question) {
   const textarea = container.querySelector('.clipchat-card__ta')
@@ -156,6 +359,142 @@ async function askQuestion(container, question) {
     textarea.dispatchEvent(new globalThis.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
   })
 }
+
+/** Put text in the composer without sending it. */
+async function typeText(container, text) {
+  const textarea = container.querySelector('.clipchat-card__ta')
+  const setter = Object.getOwnPropertyDescriptor(globalThis.window.HTMLTextAreaElement.prototype, 'value').set
+  await act(async () => {
+    setter.call(textarea, text)
+    textarea.dispatchEvent(new globalThis.window.Event('input', { bubbles: true }))
+  })
+}
+
+/** One Enter keydown with browser-specific IME flags. */
+function enterEvent({ isComposing, keyCode } = {}) {
+  const event = new globalThis.window.KeyboardEvent('keydown', {
+    key: 'Enter',
+    bubbles: true,
+    cancelable: true,
+  })
+  if (isComposing !== undefined) Object.defineProperty(event, 'isComposing', { value: isComposing })
+  if (keyCode !== undefined) Object.defineProperty(event, 'keyCode', { value: keyCode })
+  return event
+}
+
+test('Chinese IME Enter confirms candidates before it can send', async () => {
+  const asks = []
+  const base = answerFetch()
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/dsh-clipchat/ask')) asks.push(JSON.parse(init.body))
+    return base(url, init)
+  }
+  await withCard(async ({ container }) => {
+    await typeText(container, '你好')
+    const textarea = container.querySelector('.clipchat-card__ta')
+    await act(async () => {
+      textarea.dispatchEvent(new globalThis.window.Event('compositionstart', { bubbles: true }))
+      textarea.dispatchEvent(enterEvent({ isComposing: true }))
+    })
+    assert.equal(asks.length, 0, 'Enter during composition is for candidate selection')
+
+    await act(async () => {
+      textarea.dispatchEvent(new globalThis.window.Event('compositionend', { bubbles: true }))
+      textarea.dispatchEvent(enterEvent({ isComposing: false }))
+    })
+    assert.equal(asks.length, 0, 'the candidate-confirming Enter cannot send')
+
+    await act(async () => {
+      textarea.dispatchEvent(enterEvent())
+    })
+    await flush(40)
+    assert.equal(asks.length, 1, 'the next Enter sends normally')
+  })
+})
+
+test('an IME keyCode 229 Enter never sends', async () => {
+  let asks = 0
+  const base = answerFetch()
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/dsh-clipchat/ask')) asks += 1
+    return base(url, init)
+  }
+  await withCard(async ({ container }) => {
+    await typeText(container, '你好')
+    const textarea = container.querySelector('.clipchat-card__ta')
+    await act(async () => {
+      textarea.dispatchEvent(enterEvent({ keyCode: 229 }))
+    })
+    assert.equal(asks, 0, 'a 229 Enter is still the IME, not a send')
+    await act(async () => {
+      textarea.dispatchEvent(enterEvent())
+    })
+    await flush(40)
+    assert.equal(asks, 1)
+  })
+})
+
+test('the IME guard expires so a later Enter sends normally', async () => {
+  let asks = 0
+  const base = answerFetch()
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/dsh-clipchat/ask')) asks += 1
+    return base(url, init)
+  }
+  await withCard(async ({ container }) => {
+    await typeText(container, '你好')
+    const textarea = container.querySelector('.clipchat-card__ta')
+    await act(async () => {
+      textarea.dispatchEvent(new globalThis.window.Event('compositionstart', { bubbles: true }))
+    })
+    await act(async () => {
+      textarea.dispatchEvent(new globalThis.window.Event('compositionend', { bubbles: true }))
+    })
+    await flush(200)
+    await act(async () => {
+      textarea.dispatchEvent(enterEvent())
+    })
+    await flush(40)
+    assert.equal(asks, 1)
+  })
+})
+
+test('a new composition cancels the previous IME grace timer', async () => {
+  let asks = 0
+  const base = answerFetch()
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/dsh-clipchat/ask')) asks += 1
+    return base(url, init)
+  }
+  await withCard(async ({ container }) => {
+    await typeText(container, '你好')
+    const textarea = container.querySelector('.clipchat-card__ta')
+    await act(async () => {
+      textarea.dispatchEvent(new globalThis.window.Event('compositionstart', { bubbles: true }))
+      textarea.dispatchEvent(new globalThis.window.Event('compositionend', { bubbles: true }))
+      textarea.dispatchEvent(new globalThis.window.Event('compositionstart', { bubbles: true }))
+      textarea.dispatchEvent(new globalThis.window.Event('compositionend', { bubbles: true }))
+    })
+    await flush(200)
+    await act(async () => {
+      textarea.dispatchEvent(enterEvent())
+    })
+    await flush(40)
+    assert.equal(asks, 1)
+  })
+})
+
+test('closing the card clears a pending IME grace timer', async () => {
+  globalThis.fetch = answerFetch()
+  await withCard(async ({ container }) => {
+    await typeText(container, '你好')
+    const textarea = container.querySelector('.clipchat-card__ta')
+    await act(async () => {
+      textarea.dispatchEvent(new globalThis.window.Event('compositionstart', { bubbles: true }))
+      textarea.dispatchEvent(new globalThis.window.Event('compositionend', { bubbles: true }))
+    })
+  })
+})
 
 /** The footer button whose label matches. */
 function footerButton(container, label) {
@@ -174,6 +513,546 @@ test('the detail strip starts off and shows the recent-turn readout', async () =
     assert.equal(strip.querySelector('.clipchat-strip__readout').textContent, 'detailOff')
     assert.equal(strip.querySelector('.clipchat-strip__switch').getAttribute('aria-checked'), 'false')
   })
+})
+
+test('the capability switch is off by default and travels with the ask', async () => {
+  const asks = []
+  const base = answerFetch()
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes('/dsh-clipchat/ask')) asks.push(JSON.parse(init.body))
+    return base(url, init)
+  }
+  await withCard(async ({ container }) => {
+    const switches = container.querySelectorAll('.clipchat-strip__switch')
+    assert.equal(switches.length, 2, 'detail and capability switches are separate')
+    assert.equal(switches[1].getAttribute('aria-checked'), 'false', 'capabilities start off')
+
+    await act(async () => {
+      click(switches[1])
+    })
+    await askQuestion(container, 'my question')
+    await flush(40)
+
+    assert.equal(asks.length, 1)
+    assert.equal(asks[0].capabilities, true, 'the switch reached the request')
+  })
+})
+
+test('a tool round names what the card is doing', async () => {
+  const scripted = toolThenAnswerFetch()
+  globalThis.fetch = scripted.fetch
+  await withCard(async ({ container }) => {
+    await askQuestion(container, 'my question')
+    await flush(200)
+    assert.ok(scripted.reads.count >= 1, 'the ask response was read')
+    assert.match(container.textContent, /thinking/, 'search completion moves the card to answering')
+    await flush(200)
+    assert.match(container.textContent, /thinking/, 'the status stays during the model wait')
+
+    await act(async () => {
+      scripted.release()
+    })
+    await flush(80)
+    assert.match(container.textContent, /the answer/)
+  })
+})
+
+test('a waiting answer shows a live activity row instead of a static cursor', async () => {
+  globalThis.fetch = pendingAskFetch()
+  await withCard(async ({ container }) => {
+    await askQuestion(container, 'my question')
+    const activity = container.querySelector('.clipchat-card__activity')
+    assert.ok(activity, 'the waiting turn has an activity row')
+    assert.equal(activity.getAttribute('role'), 'status')
+    assert.equal(activity.getAttribute('aria-live'), 'polite')
+    assert.equal(activity.querySelector('.clipchat-card__activity-text').textContent, 'thinking')
+    assert.equal(activity.querySelectorAll('.clipchat-card__activity-dot').length, 3)
+    assert.equal(container.querySelector('.clipchat-card__cursor'), null)
+  })
+})
+
+test('the web search status has no icon and uses the animated activity row', async () => {
+  globalThis.fetch = pendingAskFetch()
+  const labels = { searching: '联网搜索中', thinking: '正在回答' }
+  await withCard(async ({ container }) => {
+    const switches = container.querySelectorAll('.clipchat-strip__switch')
+    await act(async () => {
+      click(switches[1])
+    })
+    await askQuestion(container, 'my question')
+    const activity = container.querySelector('.clipchat-card__activity')
+    assert.equal(activity.querySelector('.clipchat-card__activity-text').textContent, '联网搜索中')
+    assert.doesNotMatch(activity.textContent, /🔍/u)
+  }, { props: { translate: (key) => labels[key] ?? key } })
+})
+
+test('search and answer phases count every second and turn slow after fifteen', async () => {
+  const scripted = progressThenAnswerFetch()
+  globalThis.fetch = scripted.fetch
+  const labels = {
+    searching: '联网搜索中',
+    thinking: '正在回答',
+    searchElapsed: '联网搜索中 · {seconds}s',
+    answerElapsed: '正在回答 · {seconds}s',
+    answerSlow: '模型响应较慢，仍在等待 · {seconds}s',
+  }
+  await withCard(async ({ container }) => {
+    await askQuestion(container, 'my question')
+    assert.match(container.textContent, /联网搜索中 · 1s/)
+
+    await act(async () => {
+      scripted.releaseSearch()
+    })
+    await flush(60)
+    assert.match(container.textContent, /正在回答 · 15s/)
+
+    await act(async () => {
+      scripted.releaseAnswer()
+    })
+    await flush(60)
+    assert.match(container.textContent, /模型响应较慢，仍在等待 · 16s/)
+
+    await act(async () => {
+      scripted.releaseSlow()
+    })
+    await flush(60)
+    assert.match(container.textContent, /the answer/)
+    assert.equal(container.querySelector('.clipchat-card__activity'), null)
+  }, { props: { translate: (key) => labels[key] ?? key } })
+})
+
+test('a fast fallback route is visible in the model footer', async () => {
+  globalThis.fetch = async (url) => {
+    const target = String(url)
+    if (target.includes('/models')) {
+      return {
+        ok: true,
+        json: async () => ({
+          models: [{ provider: 'deepseek-account', model: 'deepseek-flash', name: 'DeepSeek Flash' }],
+        }),
+      }
+    }
+    const body = [
+      { type: 'meta', provider: 'deepseek-account', model: 'deepseek-flash', fallback: true },
+      { type: 'delta', text: 'fast answer' },
+      { type: 'done' },
+    ].map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join('')
+    let sent = false
+    return {
+      ok: true,
+      body: {
+        getReader: () => ({
+          read: async () => {
+            if (sent) return { value: undefined, done: true }
+            sent = true
+            return { value: new TextEncoder().encode(body), done: false }
+          },
+        }),
+      },
+    }
+  }
+  await withCard(async ({ container }) => {
+    await askQuestion(container, 'my question')
+    await flush(80)
+    const label = container.querySelector('.clipchat-card__modelbtn').textContent
+    assert.match(label, /DeepSeek Flash/)
+    assert.match(label, /fastRoute/)
+  })
+})
+
+test('an interrupted question survives closing and reopening the card', async () => {
+  const env = installDom('')
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = pendingAskFetch('partial answer')
+  try {
+    const first = await mountComponent(() => cardProps())
+    await askQuestion(first.container, 'my question')
+    await flush()
+    assert.match(first.container.textContent, /my question/)
+    await first.unmount()
+
+    globalThis.fetch = async (url) => {
+      if (String(url).startsWith('/dsh-clipchat/answer?')) {
+        return {
+          ok: true,
+          json: async () => ({
+            available: true,
+            status: 'error',
+            question: 'my question',
+            answer: 'partial answer',
+          }),
+        }
+      }
+      return answerFetch()(url)
+    }
+    const second = await mountComponent(() => cardProps())
+    try {
+      assert.match(second.container.textContent, /my question/)
+      assert.match(second.container.textContent, /partial answer/)
+      assert.match(second.container.textContent, /threadRestored/)
+    } finally {
+      await second.unmount()
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+    env.restore()
+  }
+})
+
+test('a streamed partial answer is written to the draft while it waits', async () => {
+  const env = installDom('')
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = pendingAskFetch('partial answer')
+  try {
+    const mounted = await mountComponent(() => cardProps())
+    try {
+      await askQuestion(mounted.container, 'my question')
+      await flush(600)
+      const key = mounted.plugin.__test.threadDraftKeyOf('session-test', NODE_KEY, 'selected passage')
+      const draft = mounted.plugin.__test.readThreadDraft(key)
+      assert.equal(draft?.question, 'my question')
+      assert.equal(draft?.answer, 'partial answer')
+    } finally {
+      await mounted.unmount()
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+    env.restore()
+  }
+})
+
+test('an error after a delta keeps the partial answer', async () => {
+  const env = installDom('')
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = deltaThenErrorFetch()
+  try {
+    const mounted = await mountComponent(() => cardProps())
+    try {
+      await askQuestion(mounted.container, 'my question')
+      await flush(60)
+      const key = mounted.plugin.__test.threadDraftKeyOf('session-test', NODE_KEY, 'selected passage')
+      const draft = mounted.plugin.__test.readThreadDraft(key)
+      assert.equal(draft?.question, 'my question')
+      assert.equal(draft?.answer, 'partial answer')
+      assert.match(mounted.container.textContent, /partial answer/)
+    } finally {
+      await mounted.unmount()
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+    env.restore()
+  }
+})
+
+test('leaving the card does not abort the ask; the finished answer reappears on reopen', async () => {
+  const env = installDom('')
+  const originalFetch = globalThis.fetch
+  const scripted = delayedAnswerFetch()
+  const aborted = []
+  globalThis.fetch = async (url, init) => {
+    init?.signal?.addEventListener('abort', () => aborted.push(String(url)))
+    return scripted.fetch(url, init)
+  }
+  try {
+    const first = await mountComponent(() => cardProps())
+    await askQuestion(first.container, 'background question')
+    await flush(40)
+    assert.match(first.container.textContent, /background question/)
+    await first.unmount()
+
+    const highlightId = first.plugin.__test.highlightIdFor(NODE_KEY, 'selected passage', ANCHOR)
+    assert.ok(highlightId, 'the ask created a highlight')
+    const second = await mountComponent(() => cardProps({ initialHighlightId: highlightId }), {
+      plugin: first.plugin,
+    })
+    try {
+      await act(async () => {
+        scripted.release()
+      })
+      await flush(1200)
+      assert.match(second.container.textContent, /background answer/)
+      assert.doesNotMatch(second.container.textContent, /threadRestored/)
+    } finally {
+      await second.unmount()
+    }
+    assert.equal(aborted.some((url) => url.includes('/ask')), false, 'unmount never aborts the ask')
+
+    const record = first.plugin.__test.recordForHighlight(highlightId, 'selected passage')
+    assert.ok(record, 'the background ask wrote a record')
+    assert.equal(record.turns.at(-1).answer, 'background answer')
+  } finally {
+    globalThis.fetch = originalFetch
+    env.restore()
+  }
+})
+
+test('a follow-up on an existing highlight is recoverable after the page loses its stream', async () => {
+  const env = installDom('')
+  const originalFetch = globalThis.fetch
+  const base = answerFetch()
+  let submitted
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/ask')) {
+      const request = JSON.parse(init.body)
+      if (request.question === 'follow-up after reload') {
+        submitted = request
+        throw new TypeError('page lost its stream')
+      }
+    }
+    return base(url, init)
+  }
+  try {
+    const first = await mountComponent(() => cardProps())
+    await askQuestion(first.container, 'my question')
+    const highlightId = first.plugin.__test.highlightIdFor(NODE_KEY, 'selected passage', ANCHOR)
+    assert.ok(highlightId)
+    await askQuestion(first.container, 'follow-up after reload')
+    await first.unmount()
+
+    const recovered = 'the background follow-up finished'
+    let reads = 0
+    globalThis.fetch = async (url, init) => {
+      if (String(url).startsWith('/dsh-clipchat/answer?')) {
+        const query = new URL(url, 'http://localhost').searchParams
+        const available = query.get('highlightId') === submitted?.highlightId
+          && query.get('startedAt') === String(submitted?.startedAt)
+        return {
+          ok: true,
+          json: async () => ({
+            available,
+            status: reads++ === 0 ? 'streaming' : 'done',
+            question: submitted.question,
+            answer: reads === 1 ? 'working on it' : recovered,
+            provider: 'deepseek',
+            model: 'deepseek-chat',
+            updatedAt: Date.now(),
+          }),
+        }
+      }
+      return base(url, init)
+    }
+    const reopened = await mountComponent(() => cardProps({ initialHighlightId: highlightId }), {
+      plugin: first.plugin,
+    })
+    try {
+      assert.match(reopened.container.textContent, /working on it/)
+      assert.doesNotMatch(reopened.container.textContent, /threadRestored/)
+      await flush(1100)
+      assert.match(reopened.container.textContent, new RegExp(recovered))
+      assert.doesNotMatch(reopened.container.textContent, /threadRestored/)
+    } finally {
+      await reopened.unmount()
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+    env.restore()
+  }
+})
+
+test('a stale draft that matches an existing record is discarded', async () => {
+  const env = installDom('')
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = answerFetch()
+  try {
+    const first = await mountComponent(() => cardProps())
+    await askQuestion(first.container, 'my question')
+    await flush(80)
+    const highlightId = first.plugin.__test.highlightIdFor(NODE_KEY, 'selected passage', ANCHOR)
+    assert.ok(highlightId)
+    const key = first.plugin.__test.threadDraftKeyOf('session-test', NODE_KEY, 'selected passage')
+    globalThis.window.localStorage.setItem(key, JSON.stringify({
+      question: 'my question',
+      answer: '',
+      updatedAt: Date.now(),
+    }))
+    await first.unmount()
+
+    const second = await mountComponent(() => cardProps({ initialHighlightId: highlightId }), {
+      plugin: first.plugin,
+    })
+    try {
+      assert.doesNotMatch(second.container.textContent, /threadRestored/)
+      assert.match(second.container.textContent, /the answer/)
+    } finally {
+      await second.unmount()
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+    env.restore()
+  }
+})
+
+test('a page reload recovers the answer the host finished in the background', async () => {
+  const env = installDom('')
+  const originalFetch = globalThis.fetch
+  const base = answerFetch()
+  globalThis.fetch = base
+  try {
+    const first = await mountComponent(() => cardProps())
+    await askQuestion(first.container, 'first question')
+    await flush(80)
+    const highlightId = first.plugin.__test.highlightIdFor(NODE_KEY, 'selected passage', ANCHOR)
+    assert.ok(highlightId)
+    const key = first.plugin.__test.threadDraftKeyOf('session-test', NODE_KEY, 'selected passage')
+    globalThis.window.localStorage.setItem(key, JSON.stringify({
+      question: 'server question',
+      answer: '',
+      updatedAt: Date.now(),
+    }))
+    await first.unmount()
+
+    delete globalThis.__answerPollCount
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('/dsh-clipchat/answer')) {
+        if (globalThis.__answerPollCount === undefined) globalThis.__answerPollCount = 0
+        globalThis.__answerPollCount += 1
+        if (globalThis.__answerPollCount === 1) return { ok: false, status: 404, json: async () => ({}) }
+        return {
+          ok: true,
+          json: async () => ({
+            available: true,
+            status: 'done',
+            question: 'server question',
+            answer: 'server answer',
+            usage: { inputTokens: 5, outputTokens: 3 },
+            provider: 'deepseek',
+            model: 'deepseek-chat',
+          }),
+        }
+      }
+      return base(url, init)
+    }
+
+    const second = await mountComponent(() => cardProps({ initialHighlightId: highlightId }), {
+      plugin: first.plugin,
+    })
+    try {
+      await flush(1200)
+      await flush(1200)
+      assert.match(second.container.textContent, /server answer/)
+    } finally {
+      await second.unmount()
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+    env.restore()
+  }
+})
+
+test('recovery preserves the question when no server task is found', async (t) => {
+  const env = installDom('')
+  const originalFetch = globalThis.fetch
+  const base = answerFetch()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let reads = 0
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).startsWith('/dsh-clipchat/answer?')) return base(url, init)
+    reads += 1
+    return { ok: true, json: async () => ({ available: false }) }
+  }
+  try {
+    const seed = await mountComponent(() => cardProps())
+    const key = seed.plugin.__test.threadDraftKeyOf('session-test', NODE_KEY, 'selected passage')
+    seed.plugin.__test.writeThreadDraft(key, {
+      question: 'question to keep', answer: '', highlightId: 'h1', startedAt: 1, status: 'streaming',
+    })
+    await seed.unmount()
+    const reopened = await mountComponent(() => cardProps(), { plugin: seed.plugin })
+    try {
+      for (let tick = 1; tick < 120; tick += 1) {
+        await act(async () => t.mock.timers.tick(1000))
+      }
+      assert.equal(reads, 120)
+      assert.match(reopened.container.textContent, /question to keep/)
+      assert.match(reopened.container.textContent, /threadRestored/)
+      assert.equal(seed.plugin.__test.readThreadDraft(key).question, 'question to keep')
+    } finally {
+      await reopened.unmount()
+    }
+  } finally {
+    t.mock.timers.reset()
+    globalThis.fetch = originalFetch
+    env.restore()
+  }
+})
+
+test('a recovered host failure shows the reason instead of the generic notice', async () => {
+  const env = installDom('')
+  const originalFetch = globalThis.fetch
+  const base = answerFetch()
+  try {
+    const seed = await mountComponent(() => cardProps())
+    const key = seed.plugin.__test.threadDraftKeyOf('session-test', NODE_KEY, 'selected passage')
+    seed.plugin.__test.writeThreadDraft(key, {
+      question: 'slow question',
+      requestQuestion: 'slow question',
+      answer: '',
+      highlightId: 'h-slow',
+      startedAt: 1,
+      status: 'streaming',
+    })
+    await seed.unmount()
+
+    globalThis.fetch = async (url, init) => {
+      if (String(url).startsWith('/dsh-clipchat/answer?')) {
+        return {
+          ok: true,
+          json: async () => ({
+            available: true,
+            status: 'error',
+            question: 'slow question',
+            answer: '',
+            error: '模型 180 秒没有返回任何内容',
+          }),
+        }
+      }
+      return base(url, init)
+    }
+    const reopened = await mountComponent(() => cardProps(), { plugin: seed.plugin })
+    try {
+      await flush(60)
+      assert.match(reopened.container.textContent, /模型 180 秒没有返回任何内容/)
+      assert.doesNotMatch(reopened.container.textContent, /threadRestored/)
+    } finally {
+      await reopened.unmount()
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+    env.restore()
+  }
+})
+
+test('recovery keeps the answer in the draft if it cannot become a record', async () => {
+  const env = installDom('')
+  const originalFetch = globalThis.fetch
+  const base = answerFetch()
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).startsWith('/dsh-clipchat/answer?')) return base(url, init)
+    return {
+      ok: true,
+      json: async () => ({
+        available: true, status: 'done', question: 'the recovered question', answer: 'answer without route metadata',
+      }),
+    }
+  }
+  try {
+    const seed = await mountComponent(() => cardProps())
+    const key = seed.plugin.__test.threadDraftKeyOf('session-test', NODE_KEY, 'selected passage')
+    seed.plugin.__test.writeThreadDraft(key, {
+      question: 'the recovered question', answer: '', highlightId: 'h1', startedAt: 1,
+    })
+    await seed.unmount()
+    const reopened = await mountComponent(() => cardProps(), { plugin: seed.plugin })
+    try {
+      assert.match(reopened.container.textContent, /answer without route metadata/)
+      assert.equal(seed.plugin.__test.readThreadDraft(key).answer, 'answer without route metadata')
+    } finally {
+      await reopened.unmount()
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+    env.restore()
+  }
 })
 
 test('the injected-now popover opens above the composer, not over it', async () => {
@@ -198,7 +1077,10 @@ test('turning detailed mode on reads the digest and shows the full history', asy
     digest: {
       available: true,
       digest: '<summary>earlier</summary><history><turn n="1"/></history>',
-      stats: { turns: 12, tools: 40, summaryChars: 800, chars: 9000, tokens: 5600, firstTurn: 3 },
+      stats: {
+        turns: 3, tools: 40, summaryChars: 800, chars: 9000, tokens: 5600,
+        firstTurn: 3, lastTurn: 5, turnNumbers: [3, 4, 5], omittedTurns: 2,
+      },
     },
   })
   await withCard(async ({ container }) => {
@@ -260,7 +1142,10 @@ test('a ready digest is sent with the next ask', async () => {
     digest: {
       available: true,
       digest: '<summary>earlier</summary>',
-      stats: { turns: 12, tools: 40, summaryChars: 800, chars: 9000, tokens: 5600, firstTurn: 3 },
+      stats: {
+        turns: 3, tools: 40, summaryChars: 800, chars: 9000, tokens: 5600,
+        firstTurn: 3, lastTurn: 5, turnNumbers: [3, 4, 5], omittedTurns: 2,
+      },
     },
   })
   globalThis.fetch = async (url, init) => {
@@ -286,7 +1171,10 @@ test('the detail popup lists every context row and can be pinned open', async ()
     digest: {
       available: true,
       digest: '<summary>earlier</summary>',
-      stats: { turns: 12, tools: 40, summaryChars: 800, chars: 9000, tokens: 5600, firstTurn: 3 },
+      stats: {
+        turns: 3, tools: 40, summaryChars: 800, chars: 9000, tokens: 5600,
+        firstTurn: 3, lastTurn: 5, turnNumbers: [3, 4, 5], omittedTurns: 2,
+      },
     },
   })
   await withCard(async ({ container }) => {
@@ -299,9 +1187,119 @@ test('the detail popup lists every context row and can be pinned open', async ()
     await act(async () => {
       click(more)
     })
-    const rows = container.querySelectorAll('.clipchat-strip__row')
-    assert.ok(rows.length >= 7, 'every context row is listed')
+    const sections = container.querySelectorAll('.clipchat-strip__section')
+    assert.equal(sections.length, 2, 'base context and history scope are separate')
+    assert.equal(container.querySelectorAll('.clipchat-strip__row').length, 3, 'base rows stay visible')
+    assert.match(container.querySelector('.clipchat-strip__history-range').textContent, /turnRange/)
+    assert.match(container.querySelector('.clipchat-strip__history-meta').textContent, /charsValue/)
+    assert.match(container.querySelector('.clipchat-strip__history-meta').textContent, /historyTools/)
+    assert.match(container.querySelector('.clipchat-strip__history-note').textContent, /historyNoteOn/)
     assert.ok(container.querySelector('.clipchat-strip__foot').textContent.length > 0, 'the total is shown')
+  })
+})
+
+test('the context popup explains the turn scope in plain Chinese', async () => {
+  globalThis.fetch = answerFetch({
+    digest: {
+      available: true,
+      digest: '<history><turn n="3"/></history>',
+      stats: {
+        turns: 3, tools: 40, summaryChars: 800, chars: 9000, tokens: 5600,
+        firstTurn: 3, lastTurn: 5, turnNumbers: [3, 4, 5], omittedTurns: 2,
+      },
+    },
+  })
+  await withCard(async ({ container }) => {
+    assert.equal(
+      container.querySelector('.clipchat-card__composerhint').textContent,
+      'Enter 发送 · Shift+Enter 换行',
+    )
+    const more = container.querySelector('.clipchat-strip__more')
+    await act(async () => {
+      click(more)
+    })
+    assert.match(container.querySelector('.clipchat-strip__lead').textContent, /只替换会话轮次/)
+    assert.match(container.querySelector('.clipchat-strip__history-range').textContent, /暂无更早轮次/)
+    assert.match(container.querySelector('.clipchat-strip__history-note').textContent, /替换为全量历史/)
+
+    await act(async () => {
+      click(container.querySelector('.clipchat-strip__switch'))
+    })
+    await flush()
+    assert.equal(container.querySelector('.clipchat-strip__mode').textContent, '全量历史')
+    assert.equal(container.querySelector('.clipchat-strip__history-range').textContent, '第 3–5 轮')
+    assert.equal(container.querySelector('.clipchat-strip__history-count').textContent, '共 3 轮')
+    assert.match(container.querySelector('.clipchat-strip__history-meta').textContent, /工具记录 40 次/)
+    assert.match(container.querySelector('.clipchat-strip__history-meta').textContent, /压缩摘要 800 字/)
+    assert.match(container.querySelector('.clipchat-strip__history-meta').textContent, /更早 2 轮已压缩/)
+    assert.equal(container.querySelector('.clipchat-strip__history-note').textContent, '已替换关闭时的近 3 轮问答')
+    assert.match(container.querySelector('.clipchat-strip__foot').textContent, /合计/)
+  }, {
+    build: (plugin) => cardProps({
+      translate: (key) => plugin.__test.dictionaries.zh[key] ?? key,
+    }),
+  })
+})
+
+test('a single recent turn is named explicitly', async () => {
+  globalThis.fetch = answerFetch()
+  const oneEarlierTurn = (selector) => selector({
+    nodes: {
+      get: (key) => {
+        if (key === 'u1') return { kind: 'user', content: [{ type: 'text', text: 'earlier question' }] }
+        if (key === 'a1') {
+          return {
+            kind: 'assistant-step',
+            data: { status: 'settled', turn: 1, blocks: [{ kind: 'text', text: 'earlier answer' }] },
+          }
+        }
+        if (key === NODE_KEY) return { kind: 'assistant-step', data: { status: 'settled', turn: 2, blocks: [] } }
+        return undefined
+      },
+    },
+    timeline: { turnOrder: [1, 2], turns: new Map([[1, { status: 'settled' }]]) },
+    locations: { getTurn: (turn) => (turn === 1 ? ['u1', 'a1'] : []) },
+  })
+  await withCard(async ({ container }) => {
+    await act(async () => {
+      click(container.querySelector('.clipchat-strip__more'))
+    })
+    assert.equal(container.querySelector('.clipchat-strip__history-range').textContent, '第 1 轮')
+    assert.equal(container.querySelector('.clipchat-strip__history-count').textContent, '共 1 轮')
+  }, {
+    build: (plugin) => cardProps({
+      useChat: oneEarlierTurn,
+      translate: (key) => plugin.__test.dictionaries.zh[key] ?? key,
+    }),
+  })
+})
+
+test('the highlight action and records list have distinct visible labels', async () => {
+  globalThis.fetch = answerFetch()
+  await withCard(async ({ container, plugin }) => {
+    const labels = () => [...container.querySelectorAll('.clipchat-actions__btn')]
+      .map((button) => button.textContent)
+    assert.ok(labels().includes('高亮'), 'the passage starts unhighlighted')
+    await askQuestion(container, 'my question')
+    await flush(80)
+    assert.ok(labels().includes('取消高亮'), 'the passage is highlighted by the ask')
+    assert.ok(labels().includes('查看记录 1'), 'the records list entry is visibly different')
+    assert.equal(labels().includes('保存本轮'), false, 'there is no per-answer save action')
+    assert.equal(labels().includes('取消保存'), false, 'there is no per-answer unsave action')
+
+    const cancel = footerButton(container, '取消高亮')
+    await act(async () => {
+      click(cancel)
+    })
+    await flush(30)
+    assert.ok(labels().includes('高亮'), 'one cancel removes the highlight')
+    assert.ok(labels().includes('查看记录 0'), 'the records list count updates separately')
+    assert.equal(plugin.__test.recordCount(), 0, 'the record is gone too')
+    assert.doesNotMatch(container.textContent, /my question/, 'the visible thread is forgotten')
+  }, {
+    build: (plugin) => cardProps({
+      translate: (key) => plugin.__test.dictionaries.zh[key] ?? key,
+    }),
   })
 })
 
@@ -833,6 +1831,28 @@ test('the highlight button marks the passage and unmarking drops its records', a
 
     assert.equal(plugin.__test.recordCount(), 0, 'the record went with the highlight')
     assert.ok(footerButton(container, 'highlight'), 'the button now offers to mark it')
+    assert.doesNotMatch(container.textContent, /my question/, 'the thread is forgotten in one click')
+    assert.equal(container.querySelector('.clipchat-card__ta').value, '', 'the draft is cleared too')
+  })
+})
+
+test('cancelling a highlight during an ask cannot recreate a record from the late answer', async () => {
+  const scripted = delayedAnswerFetch()
+  globalThis.fetch = scripted.fetch
+  await withCard(async ({ container, plugin }) => {
+    await askQuestion(container, 'late question')
+    await flush(40)
+    await act(async () => {
+      click(footerButton(container, 'unhighlight'))
+    })
+    await act(async () => {
+      scripted.release()
+    })
+    await flush(140)
+
+    assert.equal(plugin.__test.recordCount(), 0, 'the late answer could not recreate the record')
+    assert.equal(plugin.__test.hasHighlight(NODE_KEY, 'selected passage'), false)
+    assert.doesNotMatch(container.textContent, /late question/, 'the thread was discarded')
   })
 })
 
@@ -1191,34 +2211,6 @@ test('a denied search clipboard write is swallowed', async () => {
   } finally {
     delete globalThis.navigator
   }
-})
-
-test('re-marking an answer as a record after cancelling it works', async () => {
-  globalThis.fetch = answerFetch()
-  await withCard(async ({ container, plugin }) => {
-    await askQuestion(container, 'my question')
-    await flush(40)
-    assert.equal(plugin.__test.recordCount(), 1)
-
-    // Cancel: the only turn goes, and the record with it.
-    await act(async () => {
-      click(footerButton(container, 'unrecord'))
-    })
-    await flush()
-    assert.equal(plugin.__test.recordCount(), 0)
-
-    // Mark again: the answer is still on screen, so it can be recorded anew.
-    const again = footerButton(container, 'record')
-    assert.ok(again, 'the button offers to record it again')
-    assert.equal(again.disabled, false, 'it is enabled because an answer is present')
-    await act(async () => {
-      click(again)
-    })
-    await flush()
-
-    assert.equal(plugin.__test.recordCount(), 1, 'the answer was recorded again')
-    assert.equal(plugin.__test.recordList()[0].turns[0].question, 'my question')
-  })
 })
 
 test('selecting the same words twice keeps one highlight and one record', async () => {

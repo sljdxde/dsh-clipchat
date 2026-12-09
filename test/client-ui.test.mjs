@@ -67,7 +67,9 @@ test('threadTurns shows the recalled record alone before any new question', asyn
   const { definition } = await loadBundle()
   const plugin = definition.factory(() => makeReact())
   const turns = plugin.__test.threadTurns([], null, { turns: [{ question: 'old q', answer: 'old a' }] })
-  assert.deepEqual(turns, [{ question: 'old q', answer: 'old a', streaming: false, error: '', attachments: [], snippets: [], usage: null }])
+  assert.deepEqual(turns, [{
+    question: 'old q', answer: 'old a', streaming: false, status: '', error: '', attachments: [], snippets: [], usage: null,
+  }])
   assert.deepEqual(plugin.__test.threadTurns([], null, null), [])
   // Every turn of a multi-question record shows, oldest first.
   const many = plugin.__test.threadTurns([], null, {
@@ -79,12 +81,50 @@ test('threadTurns shows the recalled record alone before any new question', asyn
   assert.deepEqual(many.map((turn) => [turn.question, turn.answer]), [['q1', 'a1'], ['q2', 'a2']])
 })
 
-test('recordToggleLabel offers 留痕 until an answer is kept, then 取消留痕', async () => {
+test('thread draft helpers tolerate a broken storage and filter stale entries', async () => {
   const { definition } = await loadBundle()
   const plugin = definition.factory(() => makeReact())
-  const translate = (key) => `T:${key}`
-  assert.equal(plugin.__test.recordToggleLabel(null, translate), 'T:record')
-  assert.equal(plugin.__test.recordToggleLabel('r1', translate), 'T:unrecord')
+  const saved = globalThis.window
+  try {
+    const throwing = {
+      getItem: () => { throw new Error('denied') },
+      setItem: () => { throw new Error('denied') },
+      removeItem: () => { throw new Error('denied') },
+    }
+    globalThis.window = { localStorage: throwing }
+    assert.equal(plugin.__test.readThreadDraft('k'), null)
+    plugin.__test.writeThreadDraft('k', { question: 'q', answer: '', status: 'streaming' })
+    plugin.__test.clearThreadDraft('k')
+    assert.equal(plugin.__test.storedCapabilityOn(), false)
+    plugin.__test.storeCapabilityOn(true)
+
+    const memory = new Map()
+    globalThis.window = {
+      localStorage: {
+        getItem: (key) => memory.get(key) ?? null,
+        setItem: (key, value) => memory.set(key, value),
+        removeItem: (key) => memory.delete(key),
+      },
+    }
+    plugin.__test.writeThreadDraft('k', { question: 'q', answer: 'a', status: 'streaming' })
+    assert.deepEqual(plugin.__test.readThreadDraft('k'), { question: 'q', answer: 'a', status: 'interrupted' })
+    plugin.__test.storeCapabilityOn(true)
+    assert.equal(plugin.__test.storedCapabilityOn(), true)
+    plugin.__test.storeCapabilityOn(false)
+    assert.equal(plugin.__test.storedCapabilityOn(), false)
+
+    memory.set('done', JSON.stringify({ question: 'q', answer: 'a', status: 'done', updatedAt: Date.now() }))
+    assert.equal(plugin.__test.readThreadDraft('done'), null)
+    memory.set('stale', JSON.stringify({ question: 'q', answer: 'a', updatedAt: Date.now() - 25 * 60 * 60 * 1000 }))
+    assert.equal(plugin.__test.readThreadDraft('stale'), null)
+    memory.set('broken', '{not json')
+    assert.equal(plugin.__test.readThreadDraft('broken'), null)
+    plugin.__test.clearThreadDraft('k')
+    assert.equal(plugin.__test.readThreadDraft('k'), null)
+  } finally {
+    if (saved === undefined) delete globalThis.window
+    else globalThis.window = saved
+  }
 })
 
 test('insertPayloadOf never starts or ends with a newline', async () => {
@@ -263,31 +303,53 @@ test('the clipboard text of an answer drops block markers', async () => {
   assert.equal(plugin.__test.answerPlain(''), '')
 })
 
-test('the detail strip lists what the request actually carries', async () => {
+test('the context breakdown separates base context from the active history scope', async () => {
   const { definition } = await loadBundle()
   const plugin = definition.factory(() => makeReact())
   const pieces = {
     selection: 'x'.repeat(100),
     message: 'y'.repeat(200),
     neighbors: { user: 'a'.repeat(10), before: '', after: '' },
-    recent: [{ user: 'b'.repeat(20), assistant: 'c'.repeat(30) }],
+    recent: [{ turn: 2, user: 'b'.repeat(20), assistant: 'c'.repeat(30) }],
   }
 
-  // Off: four rows, total is the sum of the local context.
+  // Off: only the always-sent base rows, plus the recent-turn history block.
   const off = plugin.__test.contextRowsOf({ ...pieces, stats: null })
-  assert.deepEqual(off.rows.map((row) => row.id), ['selection', 'message', 'neighbors', 'recent'])
+  assert.deepEqual(off.rows.map((row) => row.id), ['selection', 'message', 'neighbors'])
+  assert.deepEqual(off.history, {
+    mode: 'recent',
+    chars: 50,
+    turns: 1,
+    turnNumbers: [2],
+    firstTurn: 2,
+    lastTurn: 2,
+    tools: 0,
+    summaryChars: 0,
+    omittedTurns: 0,
+  })
   assert.equal(off.chars, 100 + 200 + 10 + 50)
-  assert.equal(off.rows.every((row) => row.isNew === undefined), true)
 
-  // On: the recent row is marked replaced and the digest rows are marked new.
+  // On: the same base rows stay, and the history block is the digest instead.
   const on = plugin.__test.contextRowsOf({
     ...pieces,
-    stats: { turns: 18, tools: 207, summaryChars: 8000, chars: 42000, tokens: 26250 },
+    stats: {
+      turns: 18,
+      tools: 207,
+      summaryChars: 8000,
+      chars: 42000,
+      tokens: 26250,
+      turnNumbers: [3, 4, 5, 6],
+      firstTurn: 3,
+      lastTurn: 6,
+      omittedTurns: 14,
+    },
   })
-  assert.deepEqual(on.rows.map((row) => row.id), ['selection', 'message', 'neighbors', 'recent', 'turns', 'tools', 'summary'])
-  assert.equal(on.rows.find((row) => row.id === 'recent').isOff, true)
-  assert.deepEqual(on.rows.filter((row) => row.isNew === true).map((row) => row.id), ['turns', 'tools', 'summary'])
-  assert.equal(on.chars, off.chars + 42000)
+  assert.deepEqual(on.rows.map((row) => row.id), ['selection', 'message', 'neighbors'])
+  assert.equal(on.history.mode, 'detail')
+  assert.deepEqual(on.history.turnNumbers, [3, 4, 5, 6])
+  assert.equal(on.history.turns, 18)
+  assert.equal(on.history.omittedTurns, 14)
+  assert.equal(on.chars, 100 + 200 + 10 + 42000)
   assert.ok(on.tokens > off.tokens)
 })
 

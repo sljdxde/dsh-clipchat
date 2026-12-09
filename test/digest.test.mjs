@@ -298,6 +298,11 @@ test('a digest over its ceiling shrinks turns before dropping the summary', () =
   // before the turns do.
   assert.equal(digest.turns.at(-1).turn, 40, 'the newest turn survived')
   assert.ok(digest.chars <= 3000)
+  const stats = digestStats(digest)
+  assert.deepEqual(stats.turnNumbers, digest.turns.map((turn) => turn.turn))
+  assert.equal(stats.firstTurn, digest.turns[0].turn)
+  assert.equal(stats.lastTurn, 40)
+  assert.equal(stats.omittedTurns, digest.omittedTurns)
 })
 
 test('a digest with an empty event list is empty but valid', () => {
@@ -306,7 +311,12 @@ test('a digest with an empty event list is empty but valid', () => {
   assert.equal(digest.summary, '')
   assert.equal(digest.chars, 0)
   assert.equal(digest.omittedTurns, 0)
-  assert.equal(digestStats(digest).turns, 0)
+  const stats = digestStats(digest)
+  assert.equal(stats.turns, 0)
+  assert.deepEqual(stats.turnNumbers, [])
+  assert.equal(stats.firstTurn, null)
+  assert.equal(stats.lastTurn, null)
+  assert.equal(stats.omittedTurns, 0)
   // Nothing to say means no block at all, so the caller can skip injecting one.
   assert.equal(renderDigest(digest), '', 'an empty digest renders nothing')
 })
